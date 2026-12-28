@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AI 사용량 위젯 사용설명서</title>
+<style>
+  :root {
+    --bg: #f6f8fb;
+    --card: #ffffff;
+    --ink: #1e293b;
+    --muted: #64748b;
+    --line: #e2e8f0;
+    --blue: #2563eb;
+    --blue-bg: #eff6ff;
+    --amber: #d97706;
+    --widget-bg: #111622;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 32px 18px 60px;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+    line-height: 1.65;
+  }
+  .wrap { max-width: 820px; margin: 0 auto; }
+  .hero {
+    background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+    color: #f8fafc;
+    border-radius: 18px;
+    padding: 28px 30px;
+    margin-bottom: 24px;
+    display: flex;
+    gap: 26px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .hero-text { flex: 1 1 360px; }
+  .hero h1 { margin: 0 0 8px; font-size: 24px; }
+  .hero p { margin: 0; color: #cbd5e1; font-size: 14.5px; }
+  .hero-tags { margin-top: 14px; display: flex; gap: 8px; flex-wrap: wrap; }
+  .tag {
+    background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255,255,255,0.2);
+    color: #e2e8f0;
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .mock-widget {
+    width: 280px;
+    background: var(--widget-bg);
+    border: 1px solid rgba(255,255,255,0.18);
+    border-radius: 14px;
+    padding: 12px;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.45);
+    color: #f1f5f9;
+    font-size: 12px;
+  }
+  .mock-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 9px; }
+  .mock-title { display: flex; align-items: center; gap: 6px; font-weight: 700; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .mock-card {
+    background: rgba(255,255,255,0.07);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 9px;
+    padding: 7px 9px;
+    margin-bottom: 6px;
+  }
+  .mock-card:last-child { margin-bottom: 0; }
+  .mock-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+  .bar-bg { height: 5px; background: rgba(255,255,255,0.14); border-radius: 3px; overflow: hidden; }
+  .bar-fill { height: 100%; background: #34d399; border-radius: 3px; }
+  section {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 24px 26px;
+    margin-bottom: 20px;
+  }
+  h2 {
+    margin: 0 0 14px;
+    font-size: 18px;
+    color: #0f172a;
+    border-bottom: 2px solid #f1f5f9;
+    padding-bottom: 8px;
+  }
+  p { margin: 6px 0; font-size: 14px; }
+  .step {
+    display: flex;
+    gap: 14px;
+    padding: 14px 0;
+    border-bottom: 1px solid #f1f5f9;
+  }
+  .step:last-child { border-bottom: none; padding-bottom: 0; }
+  .step-num {
+    flex: 0 0 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: var(--blue);
+    color: #fff;
+    font-weight: 700;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+  }
+  .step-body { flex: 1; }
+  .step-title { font-weight: 700; font-size: 15px; margin-bottom: 4px; }
+  .callout {
+    background: var(--blue-bg);
+    border-left: 4px solid var(--blue);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin: 10px 0;
+    font-size: 13.5px;
+  }
+  .warn {
+    background: #fffbeb;
+    border-left: 4px solid var(--amber);
+    border-radius: 8px;
+    padding: 12px 14px;
+    margin: 10px 0;
+    font-size: 13.5px;
+  }
+  .smartscreen {
+    background: #005a9e;
+    color: #fff;
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin: 10px 0;
+    font-size: 13px;
+  }
+  .smartscreen strong { font-size: 14px; display: block; margin-bottom: 4px; }
+  .smartscreen .link-fake {
+    display: inline-block;
+    text-decoration: underline;
+    font-weight: 700;
+    margin-top: 6px;
+    color: #fde68a;
+  }
+  .pill-btn {
+    display: inline-block;
+    background: #dbeafe;
+    color: #1d4ed8;
+    border: 1px solid #93c5fd;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 1px 8px;
+    border-radius: 6px;
+  }
+  .legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+  }
+  .legend-item {
+    flex: 1 1 180px;
+    background: #f8fafc;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 13px;
+  }
+  .swatch {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13.5px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+  th { background: #f8fafc; color: #334155; font-weight: 700; }
+  .qa { margin-bottom: 14px; }
+  .qa:last-child { margin-bottom: 0; }
+  .qa-q { font-weight: 700; color: #0f172a; margin-bottom: 3px; }
+  .qa-a { color: #334155; margin: 0; font-size: 13.5px; }
+  code {
+    background: #f1f5f9;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: Consolas, monospace;
+    font-size: 12.5px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="hero">
+    <div class="hero-text">
+      <h1>AI 사용량 위젯 사용설명서</h1>
+      <p>Antigravity, GPT(Codex), Claude의 남은 사용량을 바탕화면 구석에서 한눈에 확인하는 작은 Windows 위젯입니다. 별도 설치 프로그램 없이 실행 파일만 켜면 바로 동작합니다.</p>
+      <div class="hero-tags">
+        <span class="tag">Windows 전용</span>
+        <span class="tag">3개 서비스 즉시 실시간 조회</span>
+        <span class="tag">항상 위 고정 / 한 줄 보기 지원</span>
+      </div>
+    </div>
+
+    <div class="mock-widget" aria-label="위젯 화면 예시">
+      <div class="mock-head">
+        <div class="mock-title"><span class="dot" style="background:#34d399;"></span>AI Usage <span style="color:#64748b;font-weight:400;font-size:10px;">10:30</span></div>
+        <div style="color:#94a3b8;font-size:11px;letter-spacing:3px;">[R][P][=][-][X]</div>
+      </div>
+      <div class="mock-card">
+        <div class="mock-row"><span><span class="dot" style="background:#60a5fa;margin-right:5px;"></span><b>Antigravity</b></span><span style="color:#34d399;font-weight:700;">5h 90%</span></div>
+        <div class="bar-bg"><div class="bar-fill" style="width:90%;"></div></div>
+      </div>
+      <div class="mock-card">
+        <div class="mock-row"><span><span class="dot" style="background:#10b981;margin-right:5px;"></span><b>GPT (Codex)</b></span><span style="color:#34d399;font-weight:700;">7d 98%</span></div>
+        <div class="bar-bg"><div class="bar-fill" style="width:98%;"></div></div>
+      </div>
+      <div class="mock-card">
+        <div class="mock-row"><span><span class="dot" style="background:#e8915b;margin-right:5px;"></span><b>Claude</b></span><span style="color:#34d399;font-weight:700;">5h 85%</span></div>
+        <div class="bar-bg"><div class="bar-fill" style="width:85%;"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <section>
+    <h2>1. 처음 사용할 때 따라하기 (3단계)</h2>
+
+    <div class="step">
+      <div class="step-num">1</div>
+      <div class="step-body">
+        <div class="step-title">압축을 지우지 않을 폴더에 풀어 주세요</div>
+        <p>다운로드 폴더에 그대로 두지 말고, <code>C:\AiUsageWidget</code> 또는 <code>D:\AiUsageWidget</code>처럼 계속 보관할 폴더에 압축을 풀어 주세요.</p>
+        <div class="warn">
+          <strong>왜 고정 폴더가 좋은가요?</strong><br>
+          "컴퓨터 켤 때 자동 실행"을 켜두면 현재 <code>AiUsageWidget.exe</code> 위치를 기억합니다. 나중에 폴더를 옮기면 우클릭 메뉴에서 자동 실행을 껐다가 다시 켜 주세요.
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-num">2</div>
+      <div class="step-body">
+        <div class="step-title"><code>AiUsageWidget.exe</code>를 더블 클릭해 실행합니다</div>
+        <p>실행하면 화면 오른쪽 위에 검은색 작은 카드가 나타나며, Antigravity / GPT / Claude 남은 사용량을 바로 불러옵니다.</p>
+        <div class="smartscreen">
+          <strong>파란 창("Windows의 PC 보호")이 뜨나요?</strong>
+          내부 제작 프로그램이라 처음 1번만 Windows 확인 창이 뜰 수 있습니다.<br>
+          창 왼쪽의 <span class="link-fake">[추가 정보]</span>를 누른 뒤, 아래에 새로 나오는 <span class="link-fake">[실행]</span> 버튼을 누르면 정상 실행됩니다.
+        </div>
+      </div>
+    </div>
+
+    <div class="step">
+      <div class="step-num">3</div>
+      <div class="step-body">
+        <div class="step-title">로그인이 필요한 항목만 [로그인] 버튼을 누릅니다</div>
+        <p>이미 컴퓨터에서 로그인해 쓰고 계신 서비스는 <b>아무 설정 없이 바로 숫자가 나옵니다.</b> (Claude 데스크톱 앱이나 웹에서 대화한 사용량도 함께 반영됩니다.)</p>
+        <ul>
+          <li>로그인이 안 되어 있는 항목에는 카드 안에 <span class="pill-btn">로그인</span> 버튼이 나타납니다.</li>
+          <li><span class="pill-btn">로그인</span> 버튼을 누르면 인터넷 로그인 화면이 열리며, 로그인 완료 후 검은 창에서 아무 키나 누르면 위젯이 자동 새로고침됩니다.</li>
+          <li><span class="pill-btn">설치 페이지</span>라고 뜨는 항목은 해당 AI 프로그램이 아직 PC에 설치되지 않은 상태입니다. 쓰지 않는 서비스라면 그대로 두셔도 됩니다.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 화면 보는 법</h2>
+    <p>위젯에 표시되는 숫자는 <b>"지금 얼마나 남아 있는지(잔여율)"</b>를 뜻합니다.</p>
+    <ul>
+      <li><b>5h</b>: 최근 5시간 동안 쓸 수 있는 한도 중 남은 비율</li>
+      <li><b>7d</b>: 이번 주(7일) 동안 쓸 수 있는 한도 중 남은 비율</li>
+      <li><b>초기화 4h 22m</b>: 4시간 22분 뒤에 한도가 다시 100%로 초기화됩니다. (마우스를 올리면 정확한 날짜와 시각이 보입니다.)</li>
+    </ul>
+    <div class="legend">
+      <div class="legend-item"><span class="swatch" style="background:#34d399;"></span><b>초록색 (50% 이상)</b><br>여유 있게 사용할 수 있습니다.</div>
+      <div class="legend-item"><span class="swatch" style="background:#fbbf24;"></span><b>노란색 (20% - 49%)</b><br>절반 이상 사용했습니다.</div>
+      <div class="legend-item"><span class="swatch" style="background:#f87171;"></span><b>빨간색 (20% 미만)</b><br>곧 한도에 도달합니다.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>3. 버튼과 메뉴 사용법</h2>
+    <p>카드 아무 곳이나 마우스로 잡고 끌면(드래그) 원하는 위치로 옮길 수 있으며, 옮긴 위치는 자동으로 기억됩니다.</p>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:170px;">버튼 / 동작</th>
+          <th>기능 설명</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>상단 1번째 (둥근 화살표)</td>
+          <td><b>지금 새로고침</b> - 남은 사용량을 즉시 다시 확인합니다. (단축키 <code>F5</code>)</td>
+        </tr>
+        <tr>
+          <td>상단 2번째 (압정 모양)</td>
+          <td><b>항상 위에 고정</b> - 파란색이면 다른 창을 열어도 위젯이 가려지지 않습니다.</td>
+        </tr>
+        <tr>
+          <td>상단 3번째 (두 줄 모양)</td>
+          <td><b>한 줄 간단 보기</b> - 카드를 아주 작은 3줄 요약 크기로 접거나 다시 펼칩니다.</td>
+        </tr>
+        <tr>
+          <td>상단 4번째 (빼기 모양)</td>
+          <td><b>트레이로 숨기기</b> - 바탕화면에서 잠시 숨깁니다. 화면 오른쪽 아래 시계 옆 <code>^</code> 아이콘을 눌러 삼색 막대 아이콘을 클릭하면 다시 나타납니다.</td>
+        </tr>
+        <tr>
+          <td>상단 5번째 (X 모양)</td>
+          <td><b>종료</b> - 위젯 프로그램을 완전히 끝냅니다.</td>
+        </tr>
+        <tr>
+          <td>카드 위에서 마우스 우클릭</td>
+          <td><b>전체 설정 메뉴</b> - 투명도 조절, 자동 새로고침 주기, <b>컴퓨터 켤 때 자동 실행</b>, 계정 재로그인, 사용 설명서 열기를 할 수 있습니다.</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>4. 자주 묻는 질문 (Q&amp;A)</h2>
+    <div class="qa">
+      <div class="qa-q">Q. Claude 웹이나 데스크톱 앱에서 대화한 것도 위젯에 반영되나요?</div>
+      <p class="qa-a">네! 같은 Claude 계정으로 로그인되어 있다면 웹(claude.ai)이나 데스크톱 앱에서 대화한 사용량도 1분마다 자동으로 반영됩니다. (토큰을 소모하지 않고 남은 한도만 확인합니다.)</p>
+    </div>
+    <div class="qa">
+      <div class="qa-q">Q. 내 계정 비밀번호나 토큰이 외부로 전송되나요?</div>
+      <p class="qa-a">아니요. 이 위젯은 비밀번호 파일에 접근하지 않으며, PC에 설치된 공식 도구에서 알려주는 남은 비율만 화면에 보여줍니다. 설정은 본인 PC 안에만 저장됩니다.</p>
+    </div>
+    <div class="qa">
+      <div class="qa-q">Q. 컴퓨터를 켤 때마다 자동으로 띄우고 싶어요.</div>
+      <p class="qa-a">위젯 카드 위에서 <b>마우스 오른쪽 버튼 클릭 -> [컴퓨터 켤 때 자동 실행]</b>을 체크해 두시면 됩니다.</p>
+    </div>
+    <div class="qa">
+      <div class="qa-q">Q. 새 버전이 나오면 어떻게 업데이트하나요?</div>
+      <p class="qa-a">위젯이 새 버전을 자동으로 확인합니다. 업데이트가 있으면 위젯 맨 아래에 파란색 안내와 <b>[지금 업데이트]</b> 버튼이 나타나며, 버튼을 한 번 누르면 자동으로 다운로드하고 재실행됩니다. (우클릭 -> [업데이트 확인]으로 직접 확인할 수도 있습니다.)</p>
+    </div>
+    <div class="qa">
+      <div class="qa-q">Q. 다른 동료에게도 나눠주고 싶어요.</div>
+      <p class="qa-a">처음 받으신 <code>AiUsageWidget-win-x64.zip</code> 파일을 그대로 전달하시면 됩니다. 본인의 로그인 정보나 위치 설정은 ZIP 파일에 들어 있지 않으니 안심하고 공유하실 수 있습니다.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. 프로그램 삭제 방법</h2>
+    <ol>
+      <li>위젯에서 <b>마우스 우클릭 -> [컴퓨터 켤 때 자동 실행]</b>이 체크되어 있다면 해제합니다.</li>
+      <li>위젯 오른쪽 위 <b>X</b>를 눌러 종료한 뒤, 압축을 푼 폴더를 삭제하면 완전히 정리됩니다.</li>
+    </ol>
+  </section>
+
+</div>
+</body>
+</html>
