@@ -21,6 +21,7 @@ namespace AiUsageWidget;
 
 public partial class MainWindow : Window
 {
+    private const double LowQuotaThresholdPercent = 20.0;
     private static readonly Dictionary<string, SolidColorBrush> BrushCache = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly UsageAggregator _aggregator = new();
@@ -33,6 +34,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _updateCheckTimer;
 
     private readonly Dictionary<string, ProviderUsage> _providers = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _notifiedLowBuckets = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _activeRefreshCts;
     private UpdateInfo? _availableUpdate;
     private DateTimeOffset _lastRefreshAt = DateTimeOffset.MinValue;
@@ -45,6 +47,12 @@ public partial class MainWindow : Window
         InitializeComponent();
 
         _settings = SettingsStore.Load();
+        if (!_settings.ShowAntigravity && !_settings.ShowCodex && !_settings.ShowClaude)
+        {
+            _settings.ShowAntigravity = true;
+            _settings.ShowCodex = true;
+            _settings.ShowClaude = true;
+        }
         ApplySettingsToWindow();
 
         _providers["antigravity"] = LoadingCard("antigravity", "Antigravity", "#60A5FA");
@@ -52,20 +60,15 @@ public partial class MainWindow : Window
         _providers["claude"] = LoadingCard("claude", "Claude", "#E8915B");
         RenderProviders(force: true);
 
-        _tray = new TrayController(
-            _settings.Topmost,
-            _settings.Compact,
-            _settings.Opacity,
-            _settings.RefreshSeconds,
-            SettingsStore.IsAutoStartEnabled());
+        _tray = new TrayController(_settings, SettingsStore.IsAutoStartEnabled());
 
         _tray.ToggleVisibilityRequested += () => Dispatcher.Invoke(ToggleVisibility);
         _tray.RefreshRequested += () => Dispatcher.Invoke(() => _ = RefreshAsync());
         _tray.LoginProviderRequested += key => Dispatcher.Invoke(() => LaunchProviderLogin(key));
-        _tray.InstallClaudeHookRequested += () => Dispatcher.Invoke(InstallClaudeHook);
-        _tray.UninstallClaudeHookRequested += () => Dispatcher.Invoke(UninstallClaudeHook);
+        _tray.ToggleProviderRequested += key => Dispatcher.Invoke(() => ToggleProviderVisibility(key));
         _tray.TopmostChanged += val => Dispatcher.Invoke(() => SetTopmost(val));
         _tray.CompactChanged += val => Dispatcher.Invoke(() => SetCompact(val));
+        _tray.NotifyLowQuotaChanged += val => Dispatcher.Invoke(() => SetNotifyLowQuota(val));
         _tray.OpacityChanged += val => Dispatcher.Invoke(() => SetOpacity(val));
         _tray.RefreshIntervalChanged += sec => Dispatcher.Invoke(() => SetRefreshInterval(sec));
         _tray.AutoStartChanged += val => Dispatcher.Invoke(() => SetAutoStart(val));
@@ -76,9 +79,11 @@ public partial class MainWindow : Window
 
         _aggregator.ClaudeUpdated += usage => Dispatcher.Invoke(() =>
         {
+            if (!_settings.ShowClaude) return;
             _providers["claude"] = usage;
             RenderProviders();
             UpdateTrayTooltip();
+            CheckLowQuotaNotifications();
         });
 
         _refreshTimer = new DispatcherTimer
@@ -87,7 +92,6 @@ public partial class MainWindow : Window
         };
         _refreshTimer.Tick += (_, _) =>
         {
-            // Pause external CLI polling while hidden in tray to keep CPU idle
             if (IsVisible) _ = RefreshAsync();
         };
 
@@ -158,17 +162,11 @@ public partial class MainWindow : Window
 
     private void SyncTrayState()
     {
-        _tray.SyncState(
-            _settings.Topmost,
-            _settings.Compact,
-            _settings.Opacity,
-            _settings.RefreshSeconds,
-            SettingsStore.IsAutoStartEnabled());
+        _tray.SyncState(_settings, SettingsStore.IsAutoStartEnabled());
     }
 
     private void UpdateCountdownTimerState()
     {
-        // Only tick countdown timer when Expanded Mode is visible
         if (IsVisible && !_settings.Compact)
         {
             if (!_countdownTimer.IsEnabled) _countdownTimer.Start();
@@ -326,7 +324,7 @@ public partial class MainWindow : Window
 
         try
         {
-            var results = await _aggregator.RefreshAllAsync(_activeRefreshCts.Token);
+            var results = await _aggregator.RefreshAllAsync(_settings, _activeRefreshCts.Token);
             if (results is not null)
             {
                 foreach (var p in results)
@@ -337,6 +335,7 @@ public partial class MainWindow : Window
                 UpdatedText.Text = DateTime.Now.ToString("HH:mm");
                 RenderProviders();
                 UpdateTrayTooltip();
+                CheckLowQuotaNotifications();
             }
         }
         catch (OperationCanceledException)
@@ -347,10 +346,46 @@ public partial class MainWindow : Window
         {
             _isRefreshing = false;
             RefreshBtn.IsEnabled = true;
-            var needsAttention = _providers.Values.Any(p =>
-                p.Status is ProviderStatus.Error or ProviderStatus.NeedsLogin or ProviderStatus.NeedsSetup);
+            var needsAttention = _providers.Values
+                .Where(p => _settings.IsProviderVisible(p.Key))
+                .Any(p => p.Status is ProviderStatus.Error or ProviderStatus.NeedsLogin or ProviderStatus.NeedsSetup);
             LiveDot.Fill = BrushFromHex(needsAttention ? "#FBBF24" : "#34D399");
             RuntimeCompat.TrimWorkingSet();
+        }
+    }
+
+    private void CheckLowQuotaNotifications()
+    {
+        if (!_settings.NotifyLowQuota) return;
+
+        var alerts = new List<string>();
+        foreach (var key in new[] { "antigravity", "codex", "claude" })
+        {
+            if (!_settings.IsProviderVisible(key)) continue;
+            if (!_providers.TryGetValue(key, out var p) || p.Status != ProviderStatus.Ok) continue;
+
+            foreach (var b in p.Buckets)
+            {
+                var resetEpoch = b.ResetsAt?.ToUnixTimeSeconds() ?? 0;
+                var alertKey = $"{key}:{b.Id}:{resetEpoch}";
+
+                if (b.RemainingPercent > LowQuotaThresholdPercent + 5.0)
+                {
+                    _notifiedLowBuckets.Remove(alertKey);
+                    continue;
+                }
+
+                if (b.RemainingPercent <= LowQuotaThresholdPercent && _notifiedLowBuckets.Add(alertKey))
+                {
+                    var resetSuffix = b.ResetsAt.HasValue ? $" (초기화 {FormatCountdown(b.ResetsAt.Value)})" : "";
+                    alerts.Add($"{p.DisplayName} {b.Label}: {Math.Round(b.RemainingPercent):0}% 남음{resetSuffix}");
+                }
+            }
+        }
+
+        if (alerts.Count > 0)
+        {
+            _tray.ShowBalloon("AI 잔여 사용량 부족 알림", string.Join("\n", alerts));
         }
     }
 
@@ -360,6 +395,7 @@ public partial class MainWindow : Window
 
         var now = DateTimeOffset.Now;
         var anyExpired = _providers.Values
+            .Where(p => _settings.IsProviderVisible(p.Key))
             .SelectMany(p => p.Buckets)
             .Any(b => b.ResetsAt is DateTimeOffset r && r <= now && b.RemainingPercent < 99.5);
 
@@ -379,6 +415,7 @@ public partial class MainWindow : Window
         sb.Append(_settings.Compact ? "C|" : "F|");
         foreach (var key in new[] { "antigravity", "codex", "claude" })
         {
+            if (!_settings.IsProviderVisible(key)) continue;
             if (!_providers.TryGetValue(key, out var p)) continue;
             sb.Append(key).Append(':').Append((int)p.Status).Append(':').Append(p.Badge ?? "").Append(':')
               .Append(p.StatusMessage ?? "").Append(':').Append(p.Action?.Label ?? "").Append(';');
@@ -405,12 +442,15 @@ public partial class MainWindow : Window
         _lastRenderSignature = sig;
 
         ProvidersPanel.Children.Clear();
-        var order = new[] { "antigravity", "codex", "claude" };
-        for (var i = 0; i < order.Length; i++)
+        var visibleKeys = new[] { "antigravity", "codex", "claude" }
+            .Where(k => _settings.IsProviderVisible(k) && _providers.ContainsKey(k))
+            .ToList();
+
+        for (var i = 0; i < visibleKeys.Count; i++)
         {
-            if (!_providers.TryGetValue(order[i], out var usage)) continue;
+            var usage = _providers[visibleKeys[i]];
             var element = _settings.Compact ? BuildCompactRow(usage) : BuildFullCard(usage);
-            if (element is FrameworkElement fe && i < order.Length - 1)
+            if (element is FrameworkElement fe && i < visibleKeys.Count - 1)
             {
                 fe.Margin = new Thickness(0, 0, 0, _settings.Compact ? 5 : 7);
             }
@@ -714,7 +754,9 @@ public partial class MainWindow : Window
                 break;
 
             case ProviderActionKind.InstallClaudeHook:
-                InstallClaudeHook();
+                var res = ClaudeHookService.Install();
+                ShowNotice(res.Message, isError: !res.Success);
+                _ = RefreshAsync();
                 break;
         }
     }
@@ -789,18 +831,47 @@ public partial class MainWindow : Window
         }
     }
 
-    private void InstallClaudeHook()
+    private void ToggleProviderVisibility(string key)
     {
-        var result = ClaudeHookService.Install();
-        ShowNotice(result.Message, isError: !result.Success);
-        _ = RefreshAsync();
+        var nextAgy = _settings.ShowAntigravity;
+        var nextCodex = _settings.ShowCodex;
+        var nextClaude = _settings.ShowClaude;
+        var turnedOn = false;
+
+        switch (key.ToLowerInvariant())
+        {
+            case "antigravity": nextAgy = !nextAgy; turnedOn = nextAgy; break;
+            case "codex": nextCodex = !nextCodex; turnedOn = nextCodex; break;
+            case "claude": nextClaude = !nextClaude; turnedOn = nextClaude; break;
+            default: return;
+        }
+
+        if (!nextAgy && !nextCodex && !nextClaude)
+        {
+            ShowNotice("최소 1개 서비스는 표시되어야 합니다.", isError: true);
+            return;
+        }
+
+        _settings.ShowAntigravity = nextAgy;
+        _settings.ShowCodex = nextCodex;
+        _settings.ShowClaude = nextClaude;
+        SyncTrayState();
+        SettingsStore.Save(_settings);
+        RenderProviders(force: true);
+        UpdateTrayTooltip();
+
+        if (turnedOn)
+        {
+            _ = RefreshAsync();
+        }
     }
 
-    private void UninstallClaudeHook()
+    private void SetNotifyLowQuota(bool enabled)
     {
-        var result = ClaudeHookService.Uninstall();
-        ShowNotice(result.Message, isError: !result.Success);
-        _ = RefreshAsync();
+        _settings.NotifyLowQuota = enabled;
+        SyncTrayState();
+        SettingsStore.Save(_settings);
+        ShowNotice(enabled ? "잔여량 20% 이하 시 알림을 켰습니다." : "잔여량 부족 알림을 껐습니다.");
     }
 
     private static void OpenUrl(string url)
@@ -894,15 +965,24 @@ public partial class MainWindow : Window
 
     private void UpdateTrayTooltip()
     {
-        string ShortSummary(string key, string tag)
+        var parts = new List<string>(3);
+        void TryAdd(string key, string tag)
         {
-            if (!_providers.TryGetValue(key, out var p) || p.Buckets.Count == 0) return $"{tag}:--";
+            if (!_settings.IsProviderVisible(key)) return;
+            if (!_providers.TryGetValue(key, out var p) || p.Buckets.Count == 0)
+            {
+                parts.Add($"{tag}:--");
+                return;
+            }
             var b = p.Buckets.First();
-            return $"{tag}:{Math.Round(b.RemainingPercent):0}%";
+            parts.Add($"{tag}:{Math.Round(b.RemainingPercent):0}%");
         }
 
-        var tip = $"AI Usage | {ShortSummary("antigravity", "AGY")} {ShortSummary("codex", "GPT")} {ShortSummary("claude", "CLD")}";
-        _tray.UpdateTooltip(tip);
+        TryAdd("antigravity", "AGY");
+        TryAdd("codex", "GPT");
+        TryAdd("claude", "CLD");
+
+        _tray.UpdateTooltip(parts.Count > 0 ? $"AI Usage | {string.Join(" ", parts)}" : "AI 사용량 위젯");
     }
 
     private static string FormatCountdown(DateTimeOffset resetAt)
@@ -1050,9 +1130,18 @@ public partial class MainWindow : Window
         Application.Current.Shutdown();
     }
 
+    private void Header_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount == 2)
+        {
+            SetCompact(!_settings.Compact);
+            e.Handled = true;
+        }
+    }
+
     private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ButtonState == MouseButtonState.Pressed)
+        if (e.ButtonState == MouseButtonState.Pressed && e.ClickCount == 1)
         {
             DragMove();
         }
@@ -1074,17 +1163,38 @@ public partial class MainWindow : Window
 
     private void CardContextMenu_Opened(object sender, RoutedEventArgs e)
     {
+        MenuShowAntigravity.IsChecked = _settings.ShowAntigravity;
+        MenuShowCodex.IsChecked = _settings.ShowCodex;
+        MenuShowClaude.IsChecked = _settings.ShowClaude;
         MenuTopmost.IsChecked = _settings.Topmost;
         MenuCompact.IsChecked = _settings.Compact;
+        MenuNotifyLowQuota.IsChecked = _settings.NotifyLowQuota;
         MenuAutoStart.IsChecked = SettingsStore.IsAutoStartEnabled();
         MenuCheckUpdate.Header = _availableUpdate is not null
             ? $"업데이트 ({_availableUpdate.TagName} 가능)"
             : $"업데이트 확인 ({UpdateService.CurrentVersionTag})";
+
+        foreach (var child in MenuOpacityRoot.Items.OfType<MenuItem>())
+        {
+            if (double.TryParse(child.Tag?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var preset))
+            {
+                child.IsChecked = Math.Abs(_settings.Opacity - preset) < 0.03;
+            }
+        }
+
+        foreach (var child in MenuIntervalRoot.Items.OfType<MenuItem>())
+        {
+            if (int.TryParse(child.Tag?.ToString(), out var sec))
+            {
+                child.IsChecked = _settings.RefreshSeconds == sec;
+            }
+        }
     }
 
     private void MenuRefresh_Click(object sender, RoutedEventArgs e) => _ = RefreshAsync();
     private void MenuTopmost_Click(object sender, RoutedEventArgs e) => SetTopmost(MenuTopmost.IsChecked);
     private void MenuCompact_Click(object sender, RoutedEventArgs e) => SetCompact(MenuCompact.IsChecked);
+    private void MenuNotifyLowQuota_Click(object sender, RoutedEventArgs e) => SetNotifyLowQuota(MenuNotifyLowQuota.IsChecked);
     private void MenuAutoStart_Click(object sender, RoutedEventArgs e) => SetAutoStart(MenuAutoStart.IsChecked);
     private void MenuOpenGuide_Click(object sender, RoutedEventArgs e) => OpenGuide();
     private void MenuCheckUpdate_Click(object sender, RoutedEventArgs e) => _ = CheckForUpdateAsync(userInitiated: true);
@@ -1092,8 +1202,14 @@ public partial class MainWindow : Window
     private void MenuOpenData_Click(object sender, RoutedEventArgs e) => OpenDataFolder();
     private void MenuHide_Click(object sender, RoutedEventArgs e) => HideToTray();
     private void MenuExit_Click(object sender, RoutedEventArgs e) => ExitApplication();
-    private void MenuInstallClaudeHook_Click(object sender, RoutedEventArgs e) => InstallClaudeHook();
-    private void MenuUninstallClaudeHook_Click(object sender, RoutedEventArgs e) => UninstallClaudeHook();
+
+    private void MenuToggleProvider_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuItem item && item.Tag is string key)
+        {
+            ToggleProviderVisibility(key);
+        }
+    }
 
     private void MenuLoginProvider_Click(object sender, RoutedEventArgs e)
     {

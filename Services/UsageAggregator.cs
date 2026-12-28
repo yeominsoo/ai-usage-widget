@@ -57,17 +57,18 @@ public sealed class UsageAggregator : IDisposable
         }
     }
 
-    public async Task<IReadOnlyList<ProviderUsage>?> RefreshAllAsync(CancellationToken ct)
+    public async Task<IReadOnlyList<ProviderUsage>?> RefreshAllAsync(WidgetSettings settings, CancellationToken ct)
     {
         if (!await _refreshLock.WaitAsync(0, ct)) return null;
         try
         {
-            var agyTask = _antigravity.FetchAsync(ct);
-            var codexTask = _codex.FetchAsync(ct);
-            var claudeTask = _claude.FetchAsync(ct);
+            var tasks = new List<Task<ProviderUsage>>(3);
+            if (settings.ShowAntigravity) tasks.Add(_antigravity.FetchAsync(ct));
+            if (settings.ShowCodex) tasks.Add(_codex.FetchAsync(ct));
+            if (settings.ShowClaude) tasks.Add(_claude.FetchAsync(ct));
+            if (tasks.Count == 0) return Array.Empty<ProviderUsage>();
 
-            await Task.WhenAll(agyTask, codexTask, claudeTask);
-            return new[] { agyTask.Result, codexTask.Result, claudeTask.Result };
+            return await Task.WhenAll(tasks);
         }
         finally
         {

@@ -30,7 +30,11 @@ public static class SettingsStore
                         Topmost = SimpleJson.GetBool(root, "topmost") ?? true,
                         Compact = SimpleJson.GetBool(root, "compact") ?? false,
                         Opacity = RuntimeCompat.Clamp(SimpleJson.GetDouble(root, "opacity") ?? 0.94, 0.55, 1.0),
-                        RefreshSeconds = RuntimeCompat.Clamp(SimpleJson.GetInt(root, "refreshSeconds") ?? 120, 30, 600)
+                        RefreshSeconds = RuntimeCompat.Clamp(SimpleJson.GetInt(root, "refreshSeconds") ?? 120, 30, 600),
+                        ShowAntigravity = SimpleJson.GetBool(root, "showAntigravity") ?? true,
+                        ShowCodex = SimpleJson.GetBool(root, "showCodex") ?? true,
+                        ShowClaude = SimpleJson.GetBool(root, "showClaude") ?? true,
+                        NotifyLowQuota = SimpleJson.GetBool(root, "notifyLowQuota") ?? true
                     };
                 }
             }
@@ -54,7 +58,11 @@ public static class SettingsStore
                 ["topmost"] = settings.Topmost,
                 ["compact"] = settings.Compact,
                 ["opacity"] = settings.Opacity,
-                ["refreshSeconds"] = settings.RefreshSeconds
+                ["refreshSeconds"] = settings.RefreshSeconds,
+                ["showAntigravity"] = settings.ShowAntigravity,
+                ["showCodex"] = settings.ShowCodex,
+                ["showClaude"] = settings.ShowClaude,
+                ["notifyLowQuota"] = settings.NotifyLowQuota
             };
             RuntimeCompat.WriteTextAtomic(SettingsFilePath, SimpleJson.SerializePretty(map));
         }

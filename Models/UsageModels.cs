@@ -61,6 +61,18 @@ public sealed class WidgetSettings
     public bool Compact { get; set; } = false;
     public double Opacity { get; set; } = 0.94;
     public int RefreshSeconds { get; set; } = 120;
+    public bool ShowAntigravity { get; set; } = true;
+    public bool ShowCodex { get; set; } = true;
+    public bool ShowClaude { get; set; } = true;
+    public bool NotifyLowQuota { get; set; } = true;
+
+    public bool IsProviderVisible(string key) => key.ToLowerInvariant() switch
+    {
+        "antigravity" => ShowAntigravity,
+        "codex" => ShowCodex,
+        "claude" => ShowClaude,
+        _ => true
+    };
 }
 
 public sealed class ClaudeRateLimitsCache

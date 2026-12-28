@@ -28,29 +28,32 @@
             <Border.ContextMenu>
                 <ContextMenu x:Name="CardContextMenu" Opened="CardContextMenu_Opened">
                     <MenuItem Header="지금 새로고침 (F5)" Click="MenuRefresh_Click"/>
-                    <MenuItem Header="계정 로그인 / 연동 설정">
+                    <MenuItem Header="계정 로그인">
                         <MenuItem Header="Antigravity 로그인" Tag="antigravity" Click="MenuLoginProvider_Click"/>
                         <MenuItem Header="GPT (Codex) 로그인" Tag="codex" Click="MenuLoginProvider_Click"/>
                         <MenuItem Header="Claude 로그인" Tag="claude" Click="MenuLoginProvider_Click"/>
-                        <Separator/>
-                        <MenuItem Header="Claude 자동 연동 켜기" Click="MenuInstallClaudeHook_Click"/>
-                        <MenuItem Header="Claude 자동 연동 끄기" Click="MenuUninstallClaudeHook_Click"/>
+                    </MenuItem>
+                    <MenuItem Header="표시할 서비스">
+                        <MenuItem x:Name="MenuShowAntigravity" Header="Antigravity" Tag="antigravity" IsCheckable="True" Click="MenuToggleProvider_Click"/>
+                        <MenuItem x:Name="MenuShowCodex" Header="GPT (Codex)" Tag="codex" IsCheckable="True" Click="MenuToggleProvider_Click"/>
+                        <MenuItem x:Name="MenuShowClaude" Header="Claude" Tag="claude" IsCheckable="True" Click="MenuToggleProvider_Click"/>
                     </MenuItem>
                     <Separator/>
                     <MenuItem x:Name="MenuTopmost" Header="항상 위에 고정" IsCheckable="True" Click="MenuTopmost_Click"/>
                     <MenuItem x:Name="MenuCompact" Header="한 줄 간단 보기" IsCheckable="True" Click="MenuCompact_Click"/>
-                    <MenuItem Header="투명도">
-                        <MenuItem Header="100% (진하게)" Tag="1.0" Click="MenuOpacity_Click"/>
-                        <MenuItem Header="94% (기본)" Tag="0.94" Click="MenuOpacity_Click"/>
-                        <MenuItem Header="85%" Tag="0.85" Click="MenuOpacity_Click"/>
-                        <MenuItem Header="72% (연하게)" Tag="0.72" Click="MenuOpacity_Click"/>
+                    <MenuItem x:Name="MenuNotifyLowQuota" Header="잔여량 부족 알림 (20% 이하)" IsCheckable="True" Click="MenuNotifyLowQuota_Click"/>
+                    <MenuItem x:Name="MenuOpacityRoot" Header="투명도">
+                        <MenuItem Header="100% (진하게)" Tag="1.0" IsCheckable="True" Click="MenuOpacity_Click"/>
+                        <MenuItem Header="94% (기본)" Tag="0.94" IsCheckable="True" Click="MenuOpacity_Click"/>
+                        <MenuItem Header="85%" Tag="0.85" IsCheckable="True" Click="MenuOpacity_Click"/>
+                        <MenuItem Header="72% (연하게)" Tag="0.72" IsCheckable="True" Click="MenuOpacity_Click"/>
                     </MenuItem>
-                    <MenuItem Header="자동 새로고침 주기">
-                        <MenuItem Header="1분마다" Tag="60" Click="MenuInterval_Click"/>
-                        <MenuItem Header="2분마다 (기본)" Tag="120" Click="MenuInterval_Click"/>
-                        <MenuItem Header="3분마다" Tag="180" Click="MenuInterval_Click"/>
-                        <MenuItem Header="5분마다" Tag="300" Click="MenuInterval_Click"/>
-                        <MenuItem Header="10분마다" Tag="600" Click="MenuInterval_Click"/>
+                    <MenuItem x:Name="MenuIntervalRoot" Header="자동 새로고침 주기">
+                        <MenuItem Header="1분마다" Tag="60" IsCheckable="True" Click="MenuInterval_Click"/>
+                        <MenuItem Header="2분마다 (기본)" Tag="120" IsCheckable="True" Click="MenuInterval_Click"/>
+                        <MenuItem Header="3분마다" Tag="180" IsCheckable="True" Click="MenuInterval_Click"/>
+                        <MenuItem Header="5분마다" Tag="300" IsCheckable="True" Click="MenuInterval_Click"/>
+                        <MenuItem Header="10분마다" Tag="600" IsCheckable="True" Click="MenuInterval_Click"/>
                     </MenuItem>
                     <Separator/>
                     <MenuItem x:Name="MenuAutoStart" Header="컴퓨터 켤 때 자동 실행" IsCheckable="True" Click="MenuAutoStart_Click"/>
@@ -64,8 +67,8 @@
             </Border.ContextMenu>
 
             <StackPanel Margin="12,10,12,12">
-                <!-- Header Bar -->
-                <Grid Margin="0,0,0,8">
+                <!-- Header Bar (double-click toggles Compact Mode) -->
+                <Grid Margin="0,0,0,8" Background="Transparent" MouseLeftButtonDown="Header_MouseLeftButtonDown" ToolTip="더블 클릭: 한 줄 보기 전환 / 드래그: 이동">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>

@@ -2,11 +2,12 @@ using System;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
+using AiUsageWidget.Models;
 
 namespace AiUsageWidget.Services;
 
 /// <summary>
-/// Pure Win32 Shell_NotifyIconW tray controller.
+/// Pure Win32 Shell_NotifyIconW tray controller with balloon alerts and native menus.
 /// Avoids loading System.Windows.Forms and System.Drawing to save ~15-25 MB RAM.
 /// </summary>
 public sealed class TrayController : IDisposable
@@ -20,6 +21,8 @@ public sealed class TrayController : IDisposable
     private const uint NifMessage = 0x01;
     private const uint NifIcon = 0x02;
     private const uint NifTip = 0x04;
+    private const uint NifInfo = 0x10;
+    private const uint NiifWarning = 0x02;
     private const uint NimAdd = 0x00;
     private const uint NimModify = 0x01;
     private const uint NimDelete = 0x02;
@@ -36,10 +39,12 @@ public sealed class TrayController : IDisposable
     private const uint CmdLoginAgy = 1010;
     private const uint CmdLoginCodex = 1011;
     private const uint CmdLoginClaude = 1012;
-    private const uint CmdHookInstall = 1013;
-    private const uint CmdHookUninstall = 1014;
+    private const uint CmdShowAgy = 1015;
+    private const uint CmdShowCodex = 1016;
+    private const uint CmdShowClaude = 1017;
     private const uint CmdTopmost = 1020;
     private const uint CmdCompact = 1021;
+    private const uint CmdNotifyLow = 1022;
     private const uint CmdOpacity100 = 1030;
     private const uint CmdOpacity94 = 1031;
     private const uint CmdOpacity85 = 1032;
@@ -66,16 +71,20 @@ public sealed class TrayController : IDisposable
     private bool _compact;
     private double _opacity;
     private int _refreshSeconds;
+    private bool _showAgy;
+    private bool _showCodex;
+    private bool _showClaude;
+    private bool _notifyLowQuota;
     private bool _autoStart;
     private string _tooltip = "AI 사용량 위젯";
 
     public event Action? ToggleVisibilityRequested;
     public event Action? RefreshRequested;
     public event Action<string>? LoginProviderRequested;
-    public event Action? InstallClaudeHookRequested;
-    public event Action? UninstallClaudeHookRequested;
+    public event Action<string>? ToggleProviderRequested;
     public event Action<bool>? TopmostChanged;
     public event Action<bool>? CompactChanged;
+    public event Action<bool>? NotifyLowQuotaChanged;
     public event Action<double>? OpacityChanged;
     public event Action<int>? RefreshIntervalChanged;
     public event Action<bool>? AutoStartChanged;
@@ -84,13 +93,9 @@ public sealed class TrayController : IDisposable
     public event Action? OpenDataFolderRequested;
     public event Action? ExitRequested;
 
-    public TrayController(bool topmost, bool compact, double opacity, int refreshSeconds, bool autoStart)
+    public TrayController(WidgetSettings settings, bool autoStart)
     {
-        _topmost = topmost;
-        _compact = compact;
-        _opacity = opacity;
-        _refreshSeconds = refreshSeconds;
-        _autoStart = autoStart;
+        SyncState(settings, autoStart);
         _iconHandle = CreateTrayIcon32();
         _taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated");
     }
@@ -104,12 +109,16 @@ public sealed class TrayController : IDisposable
         AddNotifyIcon();
     }
 
-    public void SyncState(bool topmost, bool compact, double opacity, int refreshSeconds, bool autoStart)
+    public void SyncState(WidgetSettings settings, bool autoStart)
     {
-        _topmost = topmost;
-        _compact = compact;
-        _opacity = opacity;
-        _refreshSeconds = refreshSeconds;
+        _topmost = settings.Topmost;
+        _compact = settings.Compact;
+        _opacity = settings.Opacity;
+        _refreshSeconds = settings.RefreshSeconds;
+        _showAgy = settings.ShowAntigravity;
+        _showCodex = settings.ShowCodex;
+        _showClaude = settings.ShowClaude;
+        _notifyLowQuota = settings.NotifyLowQuota;
         _autoStart = autoStart;
     }
 
@@ -120,6 +129,19 @@ public sealed class TrayController : IDisposable
 
         var nid = CreateData();
         nid.uFlags = NifTip;
+        Shell_NotifyIcon(NimModify, ref nid);
+    }
+
+    public void ShowBalloon(string title, string message)
+    {
+        if (!_added || _hwnd == IntPtr.Zero) return;
+
+        var nid = CreateData();
+        nid.uFlags = NifInfo;
+        nid.szInfoTitle = title.Length > 60 ? title.Substring(0, 60) : title;
+        nid.szInfo = message.Length > 250 ? message.Substring(0, 250) : message;
+        nid.dwInfoFlags = NiifWarning;
+        nid.uTimeoutOrVersion = 6000;
         Shell_NotifyIcon(NimModify, ref nid);
     }
 
@@ -138,7 +160,9 @@ public sealed class TrayController : IDisposable
         uID = 1,
         uCallbackMessage = WmTrayCallback,
         hIcon = _iconHandle,
-        szTip = _tooltip
+        szTip = _tooltip,
+        szInfo = "",
+        szInfoTitle = ""
     };
 
     private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -171,6 +195,7 @@ public sealed class TrayController : IDisposable
     {
         var menu = CreatePopupMenu();
         var accountsMenu = CreatePopupMenu();
+        var providersMenu = CreatePopupMenu();
         var opacityMenu = CreatePopupMenu();
         var intervalMenu = CreatePopupMenu();
 
@@ -182,14 +207,17 @@ public sealed class TrayController : IDisposable
             AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginAgy, "Antigravity 로그인");
             AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginCodex, "GPT (Codex) 로그인");
             AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginClaude, "Claude 로그인");
-            AppendMenu(accountsMenu, MfSeparator, UIntPtr.Zero, null);
-            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdHookInstall, "Claude 자동 연동 켜기");
-            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdHookUninstall, "Claude 자동 연동 끄기");
-            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)accountsMenu.ToInt64(), "계정 로그인 / 연동 설정");
+            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)accountsMenu.ToInt64(), "계정 로그인");
+
+            AppendMenu(providersMenu, MfString | (_showAgy ? MfChecked : 0), (UIntPtr)CmdShowAgy, "Antigravity");
+            AppendMenu(providersMenu, MfString | (_showCodex ? MfChecked : 0), (UIntPtr)CmdShowCodex, "GPT (Codex)");
+            AppendMenu(providersMenu, MfString | (_showClaude ? MfChecked : 0), (UIntPtr)CmdShowClaude, "Claude");
+            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)providersMenu.ToInt64(), "표시할 서비스");
 
             AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
             AppendMenu(menu, MfString | (_topmost ? MfChecked : 0), (UIntPtr)CmdTopmost, "항상 위에 고정");
             AppendMenu(menu, MfString | (_compact ? MfChecked : 0), (UIntPtr)CmdCompact, "한 줄 간단 보기");
+            AppendMenu(menu, MfString | (_notifyLowQuota ? MfChecked : 0), (UIntPtr)CmdNotifyLow, "잔여량 부족 알림 (20% 이하)");
 
             AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 1.0) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity100, "100% (진하게)");
             AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 0.94) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity94, "94% (기본)");
@@ -234,10 +262,12 @@ public sealed class TrayController : IDisposable
             case CmdLoginAgy: LoginProviderRequested?.Invoke("antigravity"); break;
             case CmdLoginCodex: LoginProviderRequested?.Invoke("codex"); break;
             case CmdLoginClaude: LoginProviderRequested?.Invoke("claude"); break;
-            case CmdHookInstall: InstallClaudeHookRequested?.Invoke(); break;
-            case CmdHookUninstall: UninstallClaudeHookRequested?.Invoke(); break;
+            case CmdShowAgy: ToggleProviderRequested?.Invoke("antigravity"); break;
+            case CmdShowCodex: ToggleProviderRequested?.Invoke("codex"); break;
+            case CmdShowClaude: ToggleProviderRequested?.Invoke("claude"); break;
             case CmdTopmost: TopmostChanged?.Invoke(!_topmost); break;
             case CmdCompact: CompactChanged?.Invoke(!_compact); break;
+            case CmdNotifyLow: NotifyLowQuotaChanged?.Invoke(!_notifyLowQuota); break;
             case CmdOpacity100: OpacityChanged?.Invoke(1.0); break;
             case CmdOpacity94: OpacityChanged?.Invoke(0.94); break;
             case CmdOpacity85: OpacityChanged?.Invoke(0.85); break;
@@ -260,7 +290,6 @@ public sealed class TrayController : IDisposable
         const int size = 32;
         var pixels = new uint[size * size];
 
-        // Render circular dark badge with blue ring + 3 colored bars (blue, green, amber)
         for (var y = 0; y < size; y++)
         {
             for (var x = 0; x < size; x++)
@@ -291,10 +320,10 @@ public sealed class TrayController : IDisposable
         {
             bV5Size = (uint)Marshal.SizeOf(typeof(BitmapV5Header)),
             bV5Width = size,
-            bV5Height = -size, // top-down
+            bV5Height = -size,
             bV5Planes = 1,
             bV5BitCount = 32,
-            bV5Compression = 3, // BI_BITFIELDS
+            bV5Compression = 3,
             bV5RedMask = 0x00FF0000,
             bV5GreenMask = 0x0000FF00,
             bV5BlueMask = 0x000000FF,
@@ -360,6 +389,14 @@ public sealed class TrayController : IDisposable
         public IntPtr hIcon;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
         public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+        public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+        public string szInfoTitle;
+        public uint dwInfoFlags;
     }
 
     [StructLayout(LayoutKind.Sequential)]
