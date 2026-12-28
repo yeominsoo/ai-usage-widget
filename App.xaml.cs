@@ -1,11 +1,13 @@
+using System;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using AiUsageWidget.Services;
 
 namespace AiUsageWidget;
 
-public partial class App : System.Windows.Application
+public partial class App : Application
 {
     private const string MutexName = @"Local\AiUsageWidget_SingleInstance_v1";
     private const string WakeEventName = @"Local\AiUsageWidget_WakeEvent_v1";
@@ -85,7 +87,7 @@ public partial class App : System.Windows.Application
                 var idx = WaitHandle.WaitAny(handles);
                 if (idx == 0)
                 {
-                    Dispatcher.BeginInvoke(() => _mainWindow?.BringToFront());
+                    Dispatcher.BeginInvoke(new Action(() => _mainWindow?.BringToFront()));
                 }
                 else
                 {

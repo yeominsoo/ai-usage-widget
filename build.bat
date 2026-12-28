@@ -7,4 +7,4 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-echo Build succeeded: %~dp0bin\Release\net10.0-windows\AiUsageWidget.exe
+echo Build succeeded: %~dp0bin\Release\net472\AiUsageWidget.exe

@@ -1,64 +1,39 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
-using System.Text.Encodings.Web;
-using System.Text.Json;
-using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using AiUsageWidget.Models;
 
 namespace AiUsageWidget.Services;
 
-public sealed record HookOperationResult(bool Success, string Message);
+public sealed class HookOperationResult
+{
+    public bool Success { get; }
+    public string Message { get; }
+    public HookOperationResult(bool success, string message) { Success = success; Message = message; }
+}
 
 public static class ClaudeHookService
 {
     private const string StatusLineArg = "--statusline";
     private const string LegacyHookMark = "claude-statusline.mjs";
-    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
     private static readonly Regex OfficeStatusLineRegex = new(
         @"([A-Za-z]:[\\/][^""'\r\n]+?)[\\/]office[\\/]statusline\.mjs",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly JsonSerializerOptions WriteIndentedOpts = new()
-    {
-        WriteIndented = true,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
     public static string PrevStatusLineFilePath =>
         Path.Combine(ClaudeProvider.DataDirectory, "prev-statusline.json");
 
-    public static string GetHookCommand()
-    {
-        var exePath = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "AiUsageWidget.exe");
-        return $"\"{exePath}\" {StatusLineArg}";
-    }
-
-    public static bool IsHookInstalled()
-    {
-        var files = FindClaudeSettingsFiles();
-        foreach (var file in files)
-        {
-            var cmd = ReadStatusLineCommand(file);
-            if (IsActiveWidgetCommand(cmd)) return true;
-
-            var officeOrig = TryResolveAgentDashboardOrigFile(cmd);
-            if (officeOrig is not null && File.Exists(officeOrig))
-            {
-                var origCmd = ReadCommandFromStandaloneFile(officeOrig);
-                if (IsActiveWidgetCommand(origCmd)) return true;
-            }
-        }
-        return false;
-    }
+    public static string GetHookCommand() => $"\"{RuntimeCompat.ExecutablePath}\" {StatusLineArg}";
 
     public static HookOperationResult Install()
     {
         try
         {
             var hookCommand = GetHookCommand();
-            var hookObj = new JsonObject
+            var hookObj = new Dictionary<string, object?>
             {
                 ["type"] = "command",
                 ["command"] = hookCommand
@@ -71,10 +46,9 @@ public static class ClaudeHookService
 
             if (files.Count == 0)
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(defaultSettings)!);
-                var fresh = new JsonObject { ["statusLine"] = hookObj.DeepClone() };
-                WriteJsonAtomic(defaultSettings, fresh);
-                return new HookOperationResult(true, "Claude 자동 연동을 켰습니다. 이제 Claude에서 대화를 한 번 하면 사용량이 표시됩니다.");
+                var fresh = new Dictionary<string, object?> { ["statusLine"] = hookObj };
+                RuntimeCompat.WriteTextAtomic(defaultSettings, SimpleJson.SerializePretty(fresh) + Environment.NewLine);
+                return new HookOperationResult(true, "Claude 자동 연동을 켰습니다.");
             }
 
             var updatedDirect = 0;
@@ -82,8 +56,9 @@ public static class ClaudeHookService
 
             foreach (var file in files)
             {
-                var root = ReadJsonObjectSafe(file) ?? new JsonObject();
-                var currentCmd = root["statusLine"]?["command"]?.GetValue<string>() ?? "";
+                var root = ReadJsonObjectSafe(file) ?? new Dictionary<string, object?>();
+                var statusLine = SimpleJson.GetObj(root, "statusLine");
+                var currentCmd = SimpleJson.GetString(statusLine, "command") ?? "";
 
                 var officeOrig = TryResolveAgentDashboardOrigFile(currentCmd);
                 if (officeOrig is not null)
@@ -96,10 +71,10 @@ public static class ClaudeHookService
                 {
                     if (!string.IsNullOrWhiteSpace(currentCmd) && !IsAnyWidgetCommand(currentCmd) && !File.Exists(PrevStatusLineFilePath))
                     {
-                        SavePreviousStatusLine(root["statusLine"]);
+                        SavePreviousStatusLine(statusLine);
                     }
-                    root["statusLine"] = hookObj.DeepClone();
-                    WriteJsonAtomic(file, root);
+                    root["statusLine"] = hookObj;
+                    RuntimeCompat.WriteTextAtomic(file, SimpleJson.SerializePretty(root) + Environment.NewLine);
                     updatedDirect++;
                 }
             }
@@ -110,30 +85,30 @@ public static class ClaudeHookService
                 var dir = Path.GetDirectoryName(origFile);
                 if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) continue;
 
-                var existing = ReadJsonNodeSafe(origFile);
-                var existingCmd = existing?["command"]?.GetValue<string>() ?? "";
+                var existing = ReadJsonSafe(origFile);
+                var existingCmd = existing is Dictionary<string, object?> d
+                    ? SimpleJson.GetString(d, "command") ?? ""
+                    : (existing as string ?? "");
+
                 if (!string.Equals(existingCmd, hookCommand, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!string.IsNullOrWhiteSpace(existingCmd) && !IsAnyWidgetCommand(existingCmd) && !File.Exists(PrevStatusLineFilePath))
                     {
                         SavePreviousStatusLine(existing);
                     }
-                    WriteJsonAtomic(origFile, hookObj.DeepClone());
+                    RuntimeCompat.WriteTextAtomic(origFile, SimpleJson.SerializePretty(hookObj) + Environment.NewLine);
                     updatedOffice++;
                 }
             }
 
-            var total = updatedDirect + updatedOffice;
-            if (total == 0)
-            {
-                return new HookOperationResult(true, "Claude 자동 연동이 이미 켜져 있습니다.");
-            }
-
-            return new HookOperationResult(true, "Claude 자동 연동을 켰습니다. Claude에서 대화를 한 번 하면 숫자가 표시됩니다.");
+            return new HookOperationResult(true,
+                updatedDirect + updatedOffice == 0
+                    ? "Claude 자동 연동이 이미 켜져 있습니다."
+                    : "Claude 자동 연동을 켰습니다.");
         }
         catch (Exception ex)
         {
-            return new HookOperationResult(false, $"Claude 훅 설치 실패: {ex.Message}");
+            return new HookOperationResult(false, $"Claude 연동 설정 실패: {ex.Message}");
         }
     }
 
@@ -141,23 +116,25 @@ public static class ClaudeHookService
     {
         try
         {
-            var prev = ReadJsonNodeSafe(PrevStatusLineFilePath);
+            var prev = ReadJsonSafe(PrevStatusLineFilePath);
             var restored = 0;
 
             foreach (var file in FindClaudeSettingsFiles())
             {
                 var root = ReadJsonObjectSafe(file);
                 if (root is null) continue;
-                var cmd = root["statusLine"]?["command"]?.GetValue<string>() ?? "";
+                var cmd = SimpleJson.GetString(SimpleJson.GetObj(root, "statusLine"), "command") ?? "";
 
                 var officeOrig = TryResolveAgentDashboardOrigFile(cmd);
                 if (officeOrig is not null && File.Exists(officeOrig))
                 {
-                    var origNode = ReadJsonNodeSafe(officeOrig);
-                    var origCmd = origNode?["command"]?.GetValue<string>() ?? "";
+                    var origObj = ReadJsonSafe(officeOrig);
+                    var origCmd = origObj is Dictionary<string, object?> d
+                        ? SimpleJson.GetString(d, "command") ?? ""
+                        : (origObj as string ?? "");
                     if (IsAnyWidgetCommand(origCmd))
                     {
-                        WriteRawJsonAtomic(officeOrig, prev is not null ? prev.ToJsonString(WriteIndentedOpts) : "null");
+                        RuntimeCompat.WriteTextAtomic(officeOrig, prev is not null ? SimpleJson.SerializePretty(prev) : "null");
                         restored++;
                     }
                     continue;
@@ -165,15 +142,15 @@ public static class ClaudeHookService
 
                 if (IsAnyWidgetCommand(cmd))
                 {
-                    if (prev is JsonObject prevObj && !string.IsNullOrWhiteSpace(prevObj["command"]?.GetValue<string>()))
+                    if (prev is Dictionary<string, object?> prevObj && !string.IsNullOrWhiteSpace(SimpleJson.GetString(prevObj, "command")))
                     {
-                        root["statusLine"] = prevObj.DeepClone();
+                        root["statusLine"] = prevObj;
                     }
                     else
                     {
                         root.Remove("statusLine");
                     }
-                    WriteJsonAtomic(file, root);
+                    RuntimeCompat.WriteTextAtomic(file, SimpleJson.SerializePretty(root) + Environment.NewLine);
                     restored++;
                 }
             }
@@ -183,7 +160,7 @@ public static class ClaudeHookService
         }
         catch (Exception ex)
         {
-            return new HookOperationResult(false, $"Claude 훅 제거 실패: {ex.Message}");
+            return new HookOperationResult(false, $"Claude 연동 해제 실패: {ex.Message}");
         }
     }
 
@@ -206,31 +183,26 @@ public static class ClaudeHookService
         {
             if (rawInput.Length > 0)
             {
-                using var doc = JsonDocument.Parse(rawInput);
-                var root = doc.RootElement;
-                if (root.ValueKind == JsonValueKind.Object)
-                {
-                    UpdateCacheFromPayload(root);
-                }
+                var root = SimpleJson.ParseObject(Encoding.UTF8.GetString(rawInput));
+                if (root is not null) UpdateCacheFromPayload(root);
             }
         }
         catch
         {
-            // Never disrupt Claude Code statusLine output on malformed input
+            // Never disrupt Claude Code statusLine output
         }
 
-        // Chain to any previously saved custom statusLine command (guarded against recursion)
         if (!string.Equals(Environment.GetEnvironmentVariable("AI_USAGE_WIDGET_HOOK"), "1", StringComparison.Ordinal))
         {
             try
             {
-                var prev = ReadJsonNodeSafe(PrevStatusLineFilePath);
-                var cmd = prev is JsonValue v ? v.GetValue<string>() : prev?["command"]?.GetValue<string>();
+                var prev = ReadJsonSafe(PrevStatusLineFilePath);
+                var cmd = prev is string s ? s : SimpleJson.GetString(prev as Dictionary<string, object?>, "command");
                 if (!string.IsNullOrWhiteSpace(cmd) &&
                     !IsAnyWidgetCommand(cmd) &&
-                    !OfficeStatusLineRegex.IsMatch(cmd))
+                    !OfficeStatusLineRegex.IsMatch(cmd!))
                 {
-                    RunChainedCommand(cmd, rawInput);
+                    RunChainedCommand(cmd!, rawInput);
                 }
             }
             catch
@@ -242,97 +214,55 @@ public static class ClaudeHookService
         return 0;
     }
 
-    private static void UpdateCacheFromPayload(JsonElement root)
+    private static void UpdateCacheFromPayload(Dictionary<string, object?> root)
     {
-        ClaudeRateLimitsCache existing = new();
-        try
-        {
-            if (File.Exists(ClaudeProvider.CacheFilePath))
-            {
-                var text = File.ReadAllText(ClaudeProvider.CacheFilePath, Encoding.UTF8);
-                existing = JsonSerializer.Deserialize<ClaudeRateLimitsCache>(text) ?? new();
-            }
-        }
-        catch
-        {
-            existing = new();
-        }
-
+        var existing = ReadJsonObjectSafe(ClaudeProvider.CacheFilePath) ?? new Dictionary<string, object?>();
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        ClaudeRateLimitsPayload? rl = null;
-        if (root.TryGetProperty("rate_limits", out var rlEl) && rlEl.ValueKind == JsonValueKind.Object)
+
+        Dictionary<string, object?>? rlOut = null;
+        var rlIn = SimpleJson.GetObj(root, "rate_limits");
+        if (rlIn is not null)
         {
-            var five = ParseWindow(rlEl, "five_hour");
-            var seven = ParseWindow(rlEl, "seven_day");
+            var five = NormalizeWindow(SimpleJson.GetObj(rlIn, "five_hour"));
+            var seven = NormalizeWindow(SimpleJson.GetObj(rlIn, "seven_day"));
             if (five is not null || seven is not null)
             {
-                rl = new ClaudeRateLimitsPayload { FiveHour = five, SevenDay = seven };
+                rlOut = new Dictionary<string, object?>();
+                if (five is not null) rlOut["five_hour"] = five;
+                if (seven is not null) rlOut["seven_day"] = seven;
             }
         }
 
-        string? model = null;
-        if (root.TryGetProperty("model", out var modelEl))
-        {
-            if (modelEl.ValueKind == JsonValueKind.String)
-            {
-                model = modelEl.GetString();
-            }
-            else if (modelEl.ValueKind == JsonValueKind.Object)
-            {
-                if (modelEl.TryGetProperty("display_name", out var dn) && dn.ValueKind == JsonValueKind.String)
-                    model = dn.GetString();
-                else if (modelEl.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
-                    model = id.GetString();
-            }
-        }
+        string? model = SimpleJson.GetString(root, "model")
+            ?? SimpleJson.GetString(SimpleJson.GetObj(root, "model"), "display_name", "id")
+            ?? SimpleJson.GetString(existing, "model");
 
-        string? sessionId = root.TryGetProperty("session_id", out var sidEl) && sidEl.ValueKind == JsonValueKind.String
-            ? sidEl.GetString()
-            : existing.SessionId;
-
-        double? costUsd = existing.CostUsd;
-        if (root.TryGetProperty("cost", out var costEl) &&
-            costEl.ValueKind == JsonValueKind.Object &&
-            costEl.TryGetProperty("total_cost_usd", out var totalEl) &&
-            totalEl.ValueKind == JsonValueKind.Number)
+        var next = new Dictionary<string, object?>
         {
-            costUsd = totalEl.GetDouble();
-        }
-
-        var next = new ClaudeRateLimitsCache
-        {
-            UpdatedAtMs = rl is not null ? now : existing.UpdatedAtMs,
-            LastSeenAtMs = now,
-            Model = string.IsNullOrWhiteSpace(model) ? existing.Model : model,
-            SessionId = sessionId,
-            CostUsd = costUsd,
-            RateLimits = rl ?? existing.RateLimits
+            ["updated_at"] = rlOut is not null ? now : (SimpleJson.GetLong(existing, "updated_at") ?? 0L),
+            ["last_seen_at"] = now,
+            ["model"] = model,
+            ["session_id"] = SimpleJson.GetString(root, "session_id") ?? SimpleJson.GetString(existing, "session_id"),
+            ["cost_usd"] = SimpleJson.GetDouble(SimpleJson.GetObj(root, "cost"), "total_cost_usd") ?? SimpleJson.GetDouble(existing, "cost_usd"),
+            ["rate_limits"] = rlOut ?? (object?)SimpleJson.GetObj(existing, "rate_limits")
         };
 
-        Directory.CreateDirectory(ClaudeProvider.DataDirectory);
-        var tmp = $"{ClaudeProvider.CacheFilePath}.{Environment.ProcessId}.tmp";
-        File.WriteAllText(tmp, JsonSerializer.Serialize(next, WriteIndentedOpts), Utf8NoBom);
-        File.Move(tmp, ClaudeProvider.CacheFilePath, overwrite: true);
+        RuntimeCompat.WriteTextAtomic(ClaudeProvider.CacheFilePath, SimpleJson.SerializePretty(next));
     }
 
-    private static ClaudeWindowLimit? ParseWindow(JsonElement rl, string key)
+    private static Dictionary<string, object?>? NormalizeWindow(Dictionary<string, object?>? win)
     {
-        if (!rl.TryGetProperty(key, out var win) || win.ValueKind != JsonValueKind.Object) return null;
-        if (!win.TryGetProperty("used_percentage", out var usedEl) || usedEl.ValueKind != JsonValueKind.Number) return null;
-        var used = usedEl.GetDouble();
-        if (!double.IsFinite(used)) return null;
+        if (win is null) return null;
+        var used = SimpleJson.GetDouble(win, "used_percentage");
+        if (!used.HasValue) return null;
 
-        long? resets = null;
-        if (win.TryGetProperty("resets_at", out var rEl) && rEl.ValueKind == JsonValueKind.Number && rEl.TryGetInt64(out var rv))
+        var map = new Dictionary<string, object?>
         {
-            resets = rv;
-        }
-
-        return new ClaudeWindowLimit
-        {
-            UsedPercentage = Math.Clamp(used, 0.0, 100.0),
-            ResetsAt = resets
+            ["used_percentage"] = RuntimeCompat.Clamp(used.Value, 0.0, 100.0)
         };
+        var resets = SimpleJson.GetLong(win, "resets_at");
+        if (resets.HasValue) map["resets_at"] = resets.Value;
+        return map;
     }
 
     private static void RunChainedCommand(string command, byte[] stdinBytes)
@@ -350,7 +280,7 @@ public static class ClaudeHookService
                 RedirectStandardError = false
             }
         };
-        proc.StartInfo.Environment["AI_USAGE_WIDGET_HOOK"] = "1";
+        proc.StartInfo.EnvironmentVariables["AI_USAGE_WIDGET_HOOK"] = "1";
         proc.Start();
         proc.StandardInput.BaseStream.Write(stdinBytes, 0, stdinBytes.Length);
         proc.StandardInput.BaseStream.Flush();
@@ -383,86 +313,34 @@ public static class ClaudeHookService
     private static string? TryResolveAgentDashboardOrigFile(string? command)
     {
         if (string.IsNullOrWhiteSpace(command)) return null;
-        var match = OfficeStatusLineRegex.Match(command);
+        var match = OfficeStatusLineRegex.Match(command!);
         if (!match.Success) return null;
-        var rootDir = match.Groups[1].Value;
-        return Path.Combine(rootDir, "office", "data", "statusline.json");
+        return Path.Combine(match.Groups[1].Value, "office", "data", "statusline.json");
     }
 
-    private static bool IsAnyWidgetCommand(string? command)
-    {
-        if (string.IsNullOrWhiteSpace(command)) return false;
-        return command.Contains(StatusLineArg, StringComparison.OrdinalIgnoreCase) ||
-               command.Contains(LegacyHookMark, StringComparison.OrdinalIgnoreCase);
-    }
+    private static bool IsAnyWidgetCommand(string? command) =>
+        RuntimeCompat.ContainsIgnoreCase(command, StatusLineArg) ||
+        RuntimeCompat.ContainsIgnoreCase(command, LegacyHookMark);
 
-    private static bool IsActiveWidgetCommand(string? command)
-    {
-        if (string.IsNullOrWhiteSpace(command)) return false;
-        if (command.Contains(StatusLineArg, StringComparison.OrdinalIgnoreCase))
-        {
-            var exe = ExtractQuotedOrFirstPath(command);
-            return exe is null || File.Exists(exe);
-        }
-        if (command.Contains(LegacyHookMark, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-        return false;
-    }
-
-    private static string? ExtractQuotedOrFirstPath(string command)
-    {
-        var trimmed = command.Trim();
-        if (trimmed.StartsWith('"'))
-        {
-            var end = trimmed.IndexOf('"', 1);
-            if (end > 1) return trimmed[1..end];
-        }
-        return trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-    }
-
-    private static string? ReadStatusLineCommand(string settingsPath)
-    {
-        var root = ReadJsonObjectSafe(settingsPath);
-        return root?["statusLine"]?["command"]?.GetValue<string>();
-    }
-
-    private static string? ReadCommandFromStandaloneFile(string path)
-    {
-        var node = ReadJsonNodeSafe(path);
-        return node is JsonValue v ? v.GetValue<string>() : node?["command"]?.GetValue<string>();
-    }
-
-    private static void SavePreviousStatusLine(JsonNode? node)
+    private static void SavePreviousStatusLine(object? node)
     {
         if (node is null) return;
-        Directory.CreateDirectory(ClaudeProvider.DataDirectory);
-        WriteRawJsonAtomic(PrevStatusLineFilePath, node.ToJsonString(WriteIndentedOpts));
+        RuntimeCompat.WriteTextAtomic(PrevStatusLineFilePath, SimpleJson.SerializePretty(node));
     }
 
-    private static JsonObject? ReadJsonObjectSafe(string path) => ReadJsonNodeSafe(path) as JsonObject;
+    private static Dictionary<string, object?>? ReadJsonObjectSafe(string path) =>
+        ReadJsonSafe(path) as Dictionary<string, object?>;
 
-    private static JsonNode? ReadJsonNodeSafe(string path)
+    private static object? ReadJsonSafe(string path)
     {
         try
         {
             if (!File.Exists(path)) return null;
-            return JsonNode.Parse(File.ReadAllText(path, Encoding.UTF8));
+            return SimpleJson.Parse(File.ReadAllText(path, Encoding.UTF8));
         }
         catch
         {
             return null;
         }
-    }
-
-    private static void WriteJsonAtomic(string path, JsonNode node) =>
-        WriteRawJsonAtomic(path, node.ToJsonString(WriteIndentedOpts) + Environment.NewLine);
-
-    private static void WriteRawJsonAtomic(string path, string content)
-    {
-        var tmp = $"{path}.{Environment.ProcessId}.tmp";
-        File.WriteAllText(tmp, content, Utf8NoBom);
-        File.Move(tmp, path, overwrite: true);
     }
 }

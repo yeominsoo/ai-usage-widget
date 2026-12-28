@@ -18,13 +18,9 @@ if (Test-Path $dist) {
 }
 if (Test-Path $zip) { Remove-Item $zip -Force }
 
-$publishArgs = @(
-  "publish", (Join-Path $root "AiUsageWidget.csproj"),
+$buildArgs = @(
+  "build", (Join-Path $root "AiUsageWidget.csproj"),
   "-c", "Release",
-  "-r", "win-x64",
-  "--self-contained", "true",
-  "-p:PublishSingleFile=true",
-  "-p:IncludeNativeLibrariesForSelfExtract=true",
   "-p:DebugType=none",
   "-p:DebugSymbols=false",
   "-o", $dist
@@ -32,13 +28,17 @@ $publishArgs = @(
 
 if (-not [string]::IsNullOrWhiteSpace($Version)) {
   $cleanVer = $Version.Trim().TrimStart('v', 'V')
-  $publishArgs += "-p:Version=$cleanVer"
-  $publishArgs += "-p:AssemblyVersion=$cleanVer.0"
-  $publishArgs += "-p:FileVersion=$cleanVer.0"
+  $buildArgs += "-p:Version=$cleanVer"
+  $buildArgs += "-p:AssemblyVersion=$cleanVer.0"
+  $buildArgs += "-p:FileVersion=$cleanVer.0"
 }
 
-& dotnet @publishArgs
-if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+& dotnet @buildArgs
+if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
+
+# Keep distribution folder clean (single EXE + user guides; drop unused .exe.config if empty)
+Get-ChildItem $dist -Filter "*.pdb" -ErrorAction SilentlyContinue | Remove-Item -Force
+Get-ChildItem $dist -Filter "*.exe.config" -ErrorAction SilentlyContinue | Remove-Item -Force
 
 Copy-Item (Join-Path $tpl "*") $dist -Force
 Compress-Archive -Path (Join-Path $dist "*") -DestinationPath $zip -Force

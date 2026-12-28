@@ -1,5 +1,7 @@
+using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Text.Json;
+using System.Text;
 using Microsoft.Win32;
 using AiUsageWidget.Models;
 
@@ -10,8 +12,6 @@ public static class SettingsStore
     private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "AiUsageWidget";
 
-    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
-
     public static string SettingsFilePath => Path.Combine(ClaudeProvider.DataDirectory, "settings.json");
 
     public static WidgetSettings Load()
@@ -20,13 +20,18 @@ public static class SettingsStore
         {
             if (File.Exists(SettingsFilePath))
             {
-                var json = File.ReadAllText(SettingsFilePath);
-                var loaded = JsonSerializer.Deserialize<WidgetSettings>(json);
-                if (loaded is not null)
+                var root = SimpleJson.ParseObject(File.ReadAllText(SettingsFilePath, Encoding.UTF8));
+                if (root is not null)
                 {
-                    loaded.Opacity = Math.Clamp(loaded.Opacity, 0.55, 1.0);
-                    loaded.RefreshSeconds = Math.Clamp(loaded.RefreshSeconds, 15, 600);
-                    return loaded;
+                    return new WidgetSettings
+                    {
+                        Left = SimpleJson.GetDouble(root, "left"),
+                        Top = SimpleJson.GetDouble(root, "top"),
+                        Topmost = SimpleJson.GetBool(root, "topmost") ?? true,
+                        Compact = SimpleJson.GetBool(root, "compact") ?? false,
+                        Opacity = RuntimeCompat.Clamp(SimpleJson.GetDouble(root, "opacity") ?? 0.94, 0.55, 1.0),
+                        RefreshSeconds = RuntimeCompat.Clamp(SimpleJson.GetInt(root, "refreshSeconds") ?? 120, 30, 600)
+                    };
                 }
             }
         }
@@ -42,10 +47,16 @@ public static class SettingsStore
     {
         try
         {
-            Directory.CreateDirectory(ClaudeProvider.DataDirectory);
-            var tmp = SettingsFilePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(settings, JsonOpts), new System.Text.UTF8Encoding(false));
-            File.Move(tmp, SettingsFilePath, overwrite: true);
+            var map = new Dictionary<string, object?>
+            {
+                ["left"] = settings.Left,
+                ["top"] = settings.Top,
+                ["topmost"] = settings.Topmost,
+                ["compact"] = settings.Compact,
+                ["opacity"] = settings.Opacity,
+                ["refreshSeconds"] = settings.RefreshSeconds
+            };
+            RuntimeCompat.WriteTextAtomic(SettingsFilePath, SimpleJson.SerializePretty(map));
         }
         catch
         {
@@ -75,7 +86,7 @@ public static class SettingsStore
             if (key is null) return;
             if (enabled)
             {
-                var exePath = Environment.ProcessPath;
+                var exePath = RuntimeCompat.ExecutablePath;
                 if (!string.IsNullOrWhiteSpace(exePath))
                 {
                     key.SetValue(RunValueName, $"\"{exePath}\"");

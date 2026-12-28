@@ -1,7 +1,11 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
-using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using AiUsageWidget.Models;
 
 namespace AiUsageWidget.Services;
@@ -67,12 +71,11 @@ public sealed class AntigravityProvider
                 };
             }
 
-            using var doc = JsonDocument.Parse(stdout);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("command", out var cmd) ||
-                !cmd.TryGetProperty("data", out var data) ||
-                !data.TryGetProperty("groups", out var groups) ||
-                groups.ValueKind != JsonValueKind.Array)
+            var root = SimpleJson.ParseObject(stdout);
+            var cmd = SimpleJson.GetObj(root, "command");
+            var data = SimpleJson.GetObj(cmd, "data");
+            var groups = SimpleJson.GetList(data, "groups");
+            if (groups is null)
             {
                 if (!await IsLoggedInAsync(exe, ct))
                 {
@@ -91,39 +94,37 @@ public sealed class AntigravityProvider
             }
 
             var buckets = new List<QuotaBucket>();
-            foreach (var group in groups.EnumerateArray())
+            foreach (var item in groups)
             {
-                var groupName = group.TryGetProperty("name", out var gn) ? gn.GetString() ?? "" : "";
-                var isThirdParty = groupName.Contains("Claude", StringComparison.OrdinalIgnoreCase) ||
-                                   groupName.Contains("GPT", StringComparison.OrdinalIgnoreCase);
+                var group = item as Dictionary<string, object?>;
+                if (group is null) continue;
+
+                var groupName = SimpleJson.GetString(group, "name") ?? "";
+                var isThirdParty = RuntimeCompat.ContainsIgnoreCase(groupName, "Claude") ||
+                                   RuntimeCompat.ContainsIgnoreCase(groupName, "GPT");
                 var shortGroup = isThirdParty ? "Claude/GPT" : "Gemini";
 
-                if (!group.TryGetProperty("buckets", out var groupBuckets) ||
-                    groupBuckets.ValueKind != JsonValueKind.Array)
-                {
-                    continue;
-                }
+                var groupBuckets = SimpleJson.GetList(group, "buckets");
+                if (groupBuckets is null) continue;
 
                 var parsed = new List<(int Order, QuotaBucket Bucket)>();
-                foreach (var b in groupBuckets.EnumerateArray())
+                foreach (var bObj in groupBuckets)
                 {
-                    var id = b.TryGetProperty("id", out var idEl) ? idEl.GetString() ?? "" : "";
-                    var window = b.TryGetProperty("window", out var wEl) ? wEl.GetString() ?? "" : "";
-                    if (!b.TryGetProperty("remaining_fraction", out var fracEl) ||
-                        fracEl.ValueKind != JsonValueKind.Number)
-                    {
-                        continue;
-                    }
+                    var b = bObj as Dictionary<string, object?>;
+                    if (b is null) continue;
 
-                    var remainingPct = Math.Clamp(fracEl.GetDouble() * 100.0, 0.0, 100.0);
+                    var frac = SimpleJson.GetDouble(b, "remaining_fraction");
+                    if (!frac.HasValue) continue;
+
+                    var id = SimpleJson.GetString(b, "id") ?? "";
+                    var window = SimpleJson.GetString(b, "window") ?? "";
+                    var remainingPct = RuntimeCompat.Clamp(frac.Value * 100.0, 0.0, 100.0);
+
                     DateTimeOffset? resetTime = null;
-                    if (b.TryGetProperty("reset_time", out var rtEl) && rtEl.ValueKind == JsonValueKind.String)
+                    var rawReset = SimpleJson.GetString(b, "reset_time");
+                    if (!string.IsNullOrWhiteSpace(rawReset) && DateTimeOffset.TryParse(rawReset, out var dto))
                     {
-                        var raw = rtEl.GetString();
-                        if (!string.IsNullOrWhiteSpace(raw) && DateTimeOffset.TryParse(raw, out var dto))
-                        {
-                            resetTime = dto;
-                        }
+                        resetTime = dto;
                     }
 
                     var windowLabel = window.ToLowerInvariant() switch
@@ -215,8 +216,9 @@ public sealed class AntigravityProvider
     private static string? FirstLine(string? text)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
-        return text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .FirstOrDefault();
+        return text!.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .FirstOrDefault(s => s.Length > 0);
     }
 }
 
@@ -225,7 +227,7 @@ internal static class ProcessRunner
     public static string? FindOnPath(string fileName)
     {
         var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        foreach (var dir in pathEnv.Split(new[] { Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries))
         {
             try
             {
@@ -238,6 +240,22 @@ internal static class ProcessRunner
             }
         }
         return null;
+    }
+
+    public static Task WaitForExitAsync(Process proc, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        proc.EnableRaisingEvents = true;
+        proc.Exited += (_, _) => tcs.TrySetResult(true);
+        if (proc.HasExited)
+        {
+            tcs.TrySetResult(true);
+            return tcs.Task;
+        }
+
+        var reg = ct.Register(() => tcs.TrySetCanceled());
+        tcs.Task.ContinueWith(_ => reg.Dispose(), TaskScheduler.Default);
+        return tcs.Task;
     }
 
     public static async Task<(int ExitCode, string Stdout, string Stderr)> RunAsync(
@@ -263,20 +281,21 @@ internal static class ProcessRunner
         };
 
         proc.Start();
-        proc.StandardInput.Close();
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        try { proc.StandardInput.Close(); } catch { }
+
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeoutMs);
 
         try
         {
-            await proc.WaitForExitAsync(cts.Token);
+            await WaitForExitAsync(proc, cts.Token);
         }
         catch (OperationCanceledException)
         {
-            try { proc.Kill(entireProcessTree: true); } catch { }
+            try { if (!proc.HasExited) proc.Kill(); } catch { }
             throw new TimeoutException($"{Path.GetFileName(fileName)} timed out");
         }
 

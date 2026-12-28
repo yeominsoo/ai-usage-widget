@@ -21,12 +21,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup .NET 10
+      - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "10.0.x"
+          dotnet-version: "8.0.x"
 
-      - name: Build self-contained portable package
+      - name: Build lightweight Windows package
         shell: pwsh
         run: |
           $ver = "${{ github.event.inputs.version }}"

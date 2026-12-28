@@ -1,3 +1,5 @@
+using System;
+using System.Net;
 using System.Runtime.InteropServices;
 using AiUsageWidget.Services;
 
@@ -11,6 +13,8 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+
         if (args.Length > 0)
         {
             var arg = args[0];

@@ -1,5 +1,13 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -9,19 +17,12 @@ using System.Windows.Threading;
 using AiUsageWidget.Models;
 using AiUsageWidget.Services;
 
-using WpfBrush = System.Windows.Media.Brush;
-using WpfButton = System.Windows.Controls.Button;
-using WpfColor = System.Windows.Media.Color;
-using WpfColorConverter = System.Windows.Media.ColorConverter;
-using WpfCursors = System.Windows.Input.Cursors;
-using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
-using WpfKey = System.Windows.Input.Key;
-using WpfOrientation = System.Windows.Controls.Orientation;
-
 namespace AiUsageWidget;
 
 public partial class MainWindow : Window
 {
+    private static readonly Dictionary<string, SolidColorBrush> BrushCache = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly UsageAggregator _aggregator = new();
     private readonly UpdateService _updater = new();
     private readonly WidgetSettings _settings;
@@ -34,6 +35,8 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, ProviderUsage> _providers = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _activeRefreshCts;
     private UpdateInfo? _availableUpdate;
+    private DateTimeOffset _lastRefreshAt = DateTimeOffset.MinValue;
+    private string _lastRenderSignature = "";
     private bool _isRefreshing;
     private bool _isUpdating;
 
@@ -47,7 +50,7 @@ public partial class MainWindow : Window
         _providers["antigravity"] = LoadingCard("antigravity", "Antigravity", "#60A5FA");
         _providers["codex"] = LoadingCard("codex", "GPT (Codex)", "#10B981");
         _providers["claude"] = LoadingCard("claude", "Claude", "#E8915B");
-        RenderProviders();
+        RenderProviders(force: true);
 
         _tray = new TrayController(
             _settings.Topmost,
@@ -65,7 +68,7 @@ public partial class MainWindow : Window
         _tray.CompactChanged += val => Dispatcher.Invoke(() => SetCompact(val));
         _tray.OpacityChanged += val => Dispatcher.Invoke(() => SetOpacity(val));
         _tray.RefreshIntervalChanged += sec => Dispatcher.Invoke(() => SetRefreshInterval(sec));
-        _tray.AutoStartChanged += val => Dispatcher.Invoke(() => SettingsStore.SetAutoStartEnabled(val));
+        _tray.AutoStartChanged += val => Dispatcher.Invoke(() => SetAutoStart(val));
         _tray.OpenGuideRequested += () => Dispatcher.Invoke(OpenGuide);
         _tray.CheckUpdateRequested += () => Dispatcher.Invoke(() => _ = CheckForUpdateAsync(userInitiated: true));
         _tray.OpenDataFolderRequested += () => Dispatcher.Invoke(OpenDataFolder);
@@ -82,11 +85,15 @@ public partial class MainWindow : Window
         {
             Interval = TimeSpan.FromSeconds(_settings.RefreshSeconds)
         };
-        _refreshTimer.Tick += (_, _) => _ = RefreshAsync();
+        _refreshTimer.Tick += (_, _) =>
+        {
+            // Pause external CLI polling while hidden in tray to keep CPU idle
+            if (IsVisible) _ = RefreshAsync();
+        };
 
         _countdownTimer = new DispatcherTimer
         {
-            Interval = TimeSpan.FromSeconds(30)
+            Interval = TimeSpan.FromSeconds(60)
         };
         _countdownTimer.Tick += (_, _) => OnCountdownTick();
 
@@ -106,6 +113,7 @@ public partial class MainWindow : Window
         };
         _updateCheckTimer.Tick += (_, _) => _ = CheckForUpdateAsync(userInitiated: false);
 
+        SourceInitialized += (_, _) => _tray.Attach(this);
         Loaded += MainWindow_Loaded;
         LocationChanged += MainWindow_LocationChanged;
         Closing += MainWindow_Closing;
@@ -115,10 +123,125 @@ public partial class MainWindow : Window
     {
         PositionWindowSafely();
         _refreshTimer.Start();
-        _countdownTimer.Start();
+        UpdateCountdownTimerState();
         _updateCheckTimer.Start();
         _ = RefreshAsync();
         _ = DelayedInitialUpdateCheckAsync();
+    }
+
+    private void MainWindow_LocationChanged(object? sender, EventArgs e)
+    {
+        if (!IsLoaded || WindowState != WindowState.Normal) return;
+        _settings.Left = Left;
+        _settings.Top = Top;
+        SettingsStore.Save(_settings);
+    }
+
+    private void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        _refreshTimer.Stop();
+        _countdownTimer.Stop();
+        _noticeTimer.Stop();
+        _updateCheckTimer.Stop();
+        _activeRefreshCts?.Cancel();
+        _aggregator.Dispose();
+        _tray.Dispose();
+    }
+
+    private void ApplySettingsToWindow()
+    {
+        Topmost = _settings.Topmost;
+        Opacity = _settings.Opacity;
+        UpdatePinButtonVisual();
+        UpdateCompactButtonVisual();
+    }
+
+    private void SyncTrayState()
+    {
+        _tray.SyncState(
+            _settings.Topmost,
+            _settings.Compact,
+            _settings.Opacity,
+            _settings.RefreshSeconds,
+            SettingsStore.IsAutoStartEnabled());
+    }
+
+    private void UpdateCountdownTimerState()
+    {
+        // Only tick countdown timer when Expanded Mode is visible
+        if (IsVisible && !_settings.Compact)
+        {
+            if (!_countdownTimer.IsEnabled) _countdownTimer.Start();
+        }
+        else
+        {
+            if (_countdownTimer.IsEnabled) _countdownTimer.Stop();
+        }
+    }
+
+    private void PositionWindowSafely()
+    {
+        var work = SystemParameters.WorkArea;
+        var vLeft = SystemParameters.VirtualScreenLeft;
+        var vTop = SystemParameters.VirtualScreenTop;
+        var vRight = vLeft + SystemParameters.VirtualScreenWidth;
+        var vBottom = vTop + SystemParameters.VirtualScreenHeight;
+
+        var width = ActualWidth > 0 ? ActualWidth : Width;
+        if (_settings.Left is double savedLeft &&
+            _settings.Top is double savedTop &&
+            savedLeft >= vLeft - 40 &&
+            savedLeft <= vRight - 80 &&
+            savedTop >= vTop - 10 &&
+            savedTop <= vBottom - 60)
+        {
+            Left = savedLeft;
+            Top = savedTop;
+        }
+        else
+        {
+            Left = work.Right - width - 16;
+            Top = work.Top + 16;
+        }
+    }
+
+    public void BringToFront()
+    {
+        if (!IsVisible)
+        {
+            Show();
+            UpdateCountdownTimerState();
+            if (DateTimeOffset.Now - _lastRefreshAt > TimeSpan.FromSeconds(30))
+            {
+                _ = RefreshAsync();
+            }
+        }
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+    }
+
+    private void HideToTray()
+    {
+        Hide();
+        UpdateCountdownTimerState();
+        RuntimeCompat.TrimWorkingSet();
+    }
+
+    private void ToggleVisibility()
+    {
+        if (IsVisible) HideToTray();
+        else BringToFront();
+    }
+
+    private void ShowNotice(string message, bool isError = false)
+    {
+        NoticeText.Text = message;
+        NoticeText.Foreground = BrushFromHex(isError ? "#FCA5A5" : "#BAE6FD");
+        NoticeBanner.Background = BrushFromHex(isError ? "#24F87171" : "#1F38BDF8");
+        NoticeBanner.BorderBrush = BrushFromHex(isError ? "#55F87171" : "#4438BDF8");
+        NoticeBanner.Visibility = Visibility.Visible;
+        _noticeTimer.Stop();
+        _noticeTimer.Start();
     }
 
     private async Task DelayedInitialUpdateCheckAsync()
@@ -171,10 +294,10 @@ public partial class MainWindow : Window
 
         var (ok, error) = await _updater.DownloadAndApplyAsync(
             _availableUpdate,
-            pct => Dispatcher.BeginInvoke(() =>
+            pct => Dispatcher.BeginInvoke(new Action(() =>
             {
                 UpdateBannerText.Text = $"{_availableUpdate.TagName} 다운로드 중... {pct}%";
-            }),
+            })),
             CancellationToken.None);
 
         if (ok)
@@ -189,83 +312,6 @@ public partial class MainWindow : Window
         UpdateNowBtn.IsEnabled = true;
         UpdateNowBtn.Content = "다시 시도";
         ShowNotice(error ?? "업데이트에 실패했습니다.", isError: true);
-    }
-
-    private void MainWindow_LocationChanged(object? sender, EventArgs e)
-    {
-        if (!IsLoaded || WindowState != WindowState.Normal) return;
-        _settings.Left = Left;
-        _settings.Top = Top;
-        SettingsStore.Save(_settings);
-    }
-
-    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
-    {
-        _refreshTimer.Stop();
-        _countdownTimer.Stop();
-        _noticeTimer.Stop();
-        _updateCheckTimer.Stop();
-        _activeRefreshCts?.Cancel();
-        _aggregator.Dispose();
-        _tray.Dispose();
-    }
-
-    private void ApplySettingsToWindow()
-    {
-        Topmost = _settings.Topmost;
-        Opacity = _settings.Opacity;
-        UpdatePinButtonVisual();
-        UpdateCompactButtonVisual();
-    }
-
-    private void PositionWindowSafely()
-    {
-        var work = SystemParameters.WorkArea;
-        var vLeft = SystemParameters.VirtualScreenLeft;
-        var vTop = SystemParameters.VirtualScreenTop;
-        var vRight = vLeft + SystemParameters.VirtualScreenWidth;
-        var vBottom = vTop + SystemParameters.VirtualScreenHeight;
-
-        var width = ActualWidth > 0 ? ActualWidth : Width;
-        if (_settings.Left is double savedLeft &&
-            _settings.Top is double savedTop &&
-            savedLeft >= vLeft - 40 &&
-            savedLeft <= vRight - 80 &&
-            savedTop >= vTop - 10 &&
-            savedTop <= vBottom - 60)
-        {
-            Left = savedLeft;
-            Top = savedTop;
-        }
-        else
-        {
-            Left = work.Right - width - 16;
-            Top = work.Top + 16;
-        }
-    }
-
-    public void BringToFront()
-    {
-        if (!IsVisible) Show();
-        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
-        Activate();
-    }
-
-    private void ToggleVisibility()
-    {
-        if (IsVisible) Hide();
-        else BringToFront();
-    }
-
-    private void ShowNotice(string message, bool isError = false)
-    {
-        NoticeText.Text = message;
-        NoticeText.Foreground = BrushFromHex(isError ? "#FCA5A5" : "#BAE6FD");
-        NoticeBanner.Background = BrushFromHex(isError ? "#24F87171" : "#1F38BDF8");
-        NoticeBanner.BorderBrush = BrushFromHex(isError ? "#55F87171" : "#4438BDF8");
-        NoticeBanner.Visibility = Visibility.Visible;
-        _noticeTimer.Stop();
-        _noticeTimer.Start();
     }
 
     private async Task RefreshAsync()
@@ -287,6 +333,7 @@ public partial class MainWindow : Window
                 {
                     _providers[p.Key] = p;
                 }
+                _lastRefreshAt = DateTimeOffset.Now;
                 UpdatedText.Text = DateTime.Now.ToString("HH:mm");
                 RenderProviders();
                 UpdateTrayTooltip();
@@ -303,11 +350,14 @@ public partial class MainWindow : Window
             var needsAttention = _providers.Values.Any(p =>
                 p.Status is ProviderStatus.Error or ProviderStatus.NeedsLogin or ProviderStatus.NeedsSetup);
             LiveDot.Fill = BrushFromHex(needsAttention ? "#FBBF24" : "#34D399");
+            RuntimeCompat.TrimWorkingSet();
         }
     }
 
     private void OnCountdownTick()
     {
+        if (!IsVisible || _settings.Compact) return;
+
         var now = DateTimeOffset.Now;
         var anyExpired = _providers.Values
             .SelectMany(p => p.Buckets)
@@ -323,8 +373,37 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RenderProviders()
+    private string ComputeRenderSignature()
     {
+        var sb = new StringBuilder(256);
+        sb.Append(_settings.Compact ? "C|" : "F|");
+        foreach (var key in new[] { "antigravity", "codex", "claude" })
+        {
+            if (!_providers.TryGetValue(key, out var p)) continue;
+            sb.Append(key).Append(':').Append((int)p.Status).Append(':').Append(p.Badge ?? "").Append(':')
+              .Append(p.StatusMessage ?? "").Append(':').Append(p.Action?.Label ?? "").Append(';');
+            foreach (var b in p.Buckets)
+            {
+                sb.Append(b.Label).Append('=').Append(Math.Round(b.RemainingPercent));
+                if (!_settings.Compact && b.ResetsAt.HasValue)
+                {
+                    sb.Append('@').Append(FormatCountdown(b.ResetsAt.Value));
+                }
+                sb.Append(',');
+            }
+        }
+        return sb.ToString();
+    }
+
+    private void RenderProviders(bool force = false)
+    {
+        var sig = ComputeRenderSignature();
+        if (!force && string.Equals(sig, _lastRenderSignature, StringComparison.Ordinal))
+        {
+            return;
+        }
+        _lastRenderSignature = sig;
+
         ProvidersPanel.Children.Clear();
         var order = new[] { "antigravity", "codex", "claude" };
         for (var i = 0; i < order.Length; i++)
@@ -354,7 +433,7 @@ public partial class MainWindow : Window
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var left = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new Ellipse
         {
             Width = 7,
@@ -376,8 +455,8 @@ public partial class MainWindow : Window
 
         var right = new StackPanel
         {
-            Orientation = WpfOrientation.Horizontal,
-            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center
         };
 
@@ -389,7 +468,7 @@ public partial class MainWindow : Window
             for (var i = 0; i < primaryBuckets.Count; i++)
             {
                 var b = primaryBuckets[i];
-                var shortLabel = b.Label.Replace("Gemini ", "", StringComparison.OrdinalIgnoreCase);
+                var shortLabel = b.Label.Replace("Gemini ", "");
                 if (i > 0)
                 {
                     right.Children.Add(new TextBlock
@@ -451,12 +530,11 @@ public partial class MainWindow : Window
 
         var stack = new StackPanel();
 
-        // Provider Header
         var header = new Grid { Margin = new Thickness(0, 0, 0, 6) };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var titleStack = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         titleStack.Children.Add(new Ellipse
         {
             Width = 7,
@@ -476,7 +554,7 @@ public partial class MainWindow : Window
         Grid.SetColumn(titleStack, 0);
         header.Children.Add(titleStack);
 
-        var rightMeta = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var rightMeta = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         if (usage.Key == "claude" && usage.Badge == "cache" && usage.UpdatedAt is DateTimeOffset claudeAt)
         {
             rightMeta.Children.Add(new TextBlock
@@ -509,7 +587,6 @@ public partial class MainWindow : Window
         header.Children.Add(rightMeta);
         stack.Children.Add(header);
 
-        // Buckets or Status + Inline Action Button
         if (usage.Buckets.Count > 0)
         {
             for (var i = 0; i < usage.Buckets.Count; i++)
@@ -527,8 +604,8 @@ public partial class MainWindow : Window
             {
                 var actionWrap = new StackPanel
                 {
-                    Orientation = WpfOrientation.Horizontal,
-                    HorizontalAlignment = WpfHorizontalAlignment.Right,
+                    Orientation = Orientation.Horizontal,
+                    HorizontalAlignment = HorizontalAlignment.Right,
                     Margin = new Thickness(0, 6, 0, 0)
                 };
                 actionWrap.Children.Add(BuildActionButton(extraAction, usage.AccentHex, compact: false));
@@ -551,8 +628,8 @@ public partial class MainWindow : Window
             var msg = new TextBlock
             {
                 Text = usage.Status == ProviderStatus.Loading
-                    ? "Loading..."
-                    : (usage.StatusMessage ?? "No data"),
+                    ? "불러오는 중..."
+                    : (usage.StatusMessage ?? "데이터 없음"),
                 Foreground = BrushFromHex(msgColor),
                 FontSize = 10.5,
                 TextWrapping = TextWrapping.Wrap,
@@ -576,16 +653,14 @@ public partial class MainWindow : Window
         return border;
     }
 
-    private WpfButton BuildActionButton(ProviderAction action, string accentHex, bool compact)
+    private Button BuildActionButton(ProviderAction action, string accentHex, bool compact)
     {
-        var accent = (WpfColor)WpfColorConverter.ConvertFromString(accentHex);
-        var bg = new SolidColorBrush(WpfColor.FromArgb(46, accent.R, accent.G, accent.B));
-        var bd = new SolidColorBrush(WpfColor.FromArgb(140, accent.R, accent.G, accent.B));
+        var accent = (Color)ColorConverter.ConvertFromString(accentHex);
+        var bg = BrushFromArgb(46, accent.R, accent.G, accent.B);
+        var bd = BrushFromArgb(140, accent.R, accent.G, accent.B);
         var fg = BrushFromHex("#F8FAFC");
-        bg.Freeze();
-        bd.Freeze();
 
-        var btn = new WpfButton
+        var btn = new Button
         {
             Content = action.Label,
             Foreground = fg,
@@ -595,11 +670,10 @@ public partial class MainWindow : Window
             FontSize = compact ? 10 : 10.5,
             FontWeight = FontWeights.SemiBold,
             Padding = compact ? new Thickness(7, 2, 7, 2) : new Thickness(9, 3, 9, 3),
-            Cursor = WpfCursors.Hand,
+            Cursor = Cursors.Hand,
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // Custom rounded button template
         var borderFactory = new FrameworkElementFactory(typeof(Border));
         borderFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(BackgroundProperty));
         borderFactory.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(BorderBrushProperty));
@@ -608,11 +682,11 @@ public partial class MainWindow : Window
         borderFactory.SetValue(Border.PaddingProperty, new TemplateBindingExtension(PaddingProperty));
 
         var contentFactory = new FrameworkElementFactory(typeof(ContentPresenter));
-        contentFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, WpfHorizontalAlignment.Center);
+        contentFactory.SetValue(ContentPresenter.HorizontalAlignmentProperty, HorizontalAlignment.Center);
         contentFactory.SetValue(ContentPresenter.VerticalAlignmentProperty, VerticalAlignment.Center);
         borderFactory.AppendChild(contentFactory);
 
-        btn.Template = new ControlTemplate(typeof(WpfButton)) { VisualTree = borderFactory };
+        btn.Template = new ControlTemplate(typeof(Button)) { VisualTree = borderFactory };
         btn.Click += (_, e) =>
         {
             e.Handled = true;
@@ -628,14 +702,14 @@ public partial class MainWindow : Window
             case ProviderActionKind.Login:
                 if (!string.IsNullOrWhiteSpace(action.Executable) && !string.IsNullOrWhiteSpace(action.Arguments))
                 {
-                    LaunchLoginTerminal(action.Executable, action.Arguments);
+                    LaunchLoginTerminal(action.Executable!, action.Arguments!);
                 }
                 break;
 
             case ProviderActionKind.InstallCli:
                 if (!string.IsNullOrWhiteSpace(action.Url))
                 {
-                    OpenUrl(action.Url);
+                    OpenUrl(action.Url!);
                 }
                 break;
 
@@ -704,7 +778,7 @@ public partial class MainWindow : Window
             proc.Exited += (_, _) =>
             {
                 proc.Dispose();
-                Dispatcher.BeginInvoke(() => _ = RefreshAsync());
+                Dispatcher.BeginInvoke(new Action(() => _ = RefreshAsync()));
             };
             proc.Start();
             ShowNotice("로그인 창을 열었습니다. 완료 후 자동 갱신됩니다.");
@@ -744,7 +818,7 @@ public partial class MainWindow : Window
     private static StackPanel BuildBucketRow(QuotaBucket bucket)
     {
         var container = new StackPanel();
-        var pct = Math.Clamp(bucket.RemainingPercent, 0.0, 100.0);
+        var pct = RuntimeCompat.Clamp(bucket.RemainingPercent, 0.0, 100.0);
         var health = HealthBrush(pct);
 
         var top = new Grid { Margin = new Thickness(0, 0, 0, 3) };
@@ -759,7 +833,7 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         });
 
-        var stats = new StackPanel { Orientation = WpfOrientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var stats = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         if (bucket.ResetsAt is DateTimeOffset reset)
         {
             var resetLabel = FormatCountdown(reset);
@@ -834,7 +908,7 @@ public partial class MainWindow : Window
     private static string FormatCountdown(DateTimeOffset resetAt)
     {
         var diff = resetAt - DateTimeOffset.Now;
-        if (diff <= TimeSpan.Zero) return "now";
+        if (diff <= TimeSpan.Zero) return "곧";
         if (diff.TotalDays >= 1) return $"{(int)diff.TotalDays}d {diff.Hours}h";
         if (diff.TotalHours >= 1) return $"{(int)diff.TotalHours}h {diff.Minutes}m";
         return $"{Math.Max(1, (int)Math.Ceiling(diff.TotalMinutes))}m";
@@ -843,24 +917,36 @@ public partial class MainWindow : Window
     private static string FormatAge(DateTimeOffset at)
     {
         var diff = DateTimeOffset.Now - at;
-        if (diff.TotalMinutes < 1) return "just now";
-        if (diff.TotalHours < 1) return $"{(int)diff.TotalMinutes}m ago";
-        if (diff.TotalDays < 1) return $"{(int)diff.TotalHours}h ago";
-        return $"{(int)diff.TotalDays}d ago";
+        if (diff.TotalMinutes < 1) return "방금";
+        if (diff.TotalHours < 1) return $"{(int)diff.TotalMinutes}분 전";
+        if (diff.TotalDays < 1) return $"{(int)diff.TotalHours}시간 전";
+        return $"{(int)diff.TotalDays}일 전";
     }
 
-    private static WpfBrush HealthBrush(double remainingPct)
+    private static Brush HealthBrush(double remainingPct)
     {
         if (remainingPct >= 50) return BrushFromHex("#34D399");
         if (remainingPct >= 20) return BrushFromHex("#FBBF24");
         return BrushFromHex("#F87171");
     }
 
-    private static WpfBrush BrushFromHex(string hex)
+    private static SolidColorBrush BrushFromHex(string hex)
     {
-        var color = (WpfColor)WpfColorConverter.ConvertFromString(hex);
+        if (BrushCache.TryGetValue(hex, out var cached)) return cached;
+        var color = (Color)ColorConverter.ConvertFromString(hex);
         var brush = new SolidColorBrush(color);
         brush.Freeze();
+        BrushCache[hex] = brush;
+        return brush;
+    }
+
+    private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b)
+    {
+        var key = $"#{a:X2}{r:X2}{g:X2}{b:X2}";
+        if (BrushCache.TryGetValue(key, out var cached)) return cached;
+        var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
+        brush.Freeze();
+        BrushCache[key] = brush;
         return brush;
     }
 
@@ -877,7 +963,7 @@ public partial class MainWindow : Window
         _settings.Topmost = value;
         Topmost = value;
         UpdatePinButtonVisual();
-        _tray.SyncState(_settings.Topmost, _settings.Compact);
+        SyncTrayState();
         SettingsStore.Save(_settings);
     }
 
@@ -885,23 +971,32 @@ public partial class MainWindow : Window
     {
         _settings.Compact = value;
         UpdateCompactButtonVisual();
-        _tray.SyncState(_settings.Topmost, _settings.Compact);
+        UpdateCountdownTimerState();
+        SyncTrayState();
         SettingsStore.Save(_settings);
-        RenderProviders();
+        RenderProviders(force: true);
     }
 
     private void SetOpacity(double value)
     {
-        _settings.Opacity = Math.Clamp(value, 0.55, 1.0);
+        _settings.Opacity = RuntimeCompat.Clamp(value, 0.55, 1.0);
         Opacity = _settings.Opacity;
+        SyncTrayState();
         SettingsStore.Save(_settings);
     }
 
     private void SetRefreshInterval(int seconds)
     {
-        _settings.RefreshSeconds = Math.Clamp(seconds, 15, 600);
+        _settings.RefreshSeconds = RuntimeCompat.Clamp(seconds, 30, 600);
         _refreshTimer.Interval = TimeSpan.FromSeconds(_settings.RefreshSeconds);
+        SyncTrayState();
         SettingsStore.Save(_settings);
+    }
+
+    private void SetAutoStart(bool enabled)
+    {
+        SettingsStore.SetAutoStartEnabled(enabled);
+        SyncTrayState();
     }
 
     private void UpdatePinButtonVisual()
@@ -918,7 +1013,7 @@ public partial class MainWindow : Window
 
     private void OpenGuide()
     {
-        var dir = System.IO.Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+        var dir = System.IO.Path.GetDirectoryName(RuntimeCompat.ExecutablePath) ?? AppContext.BaseDirectory;
         var candidates = new[]
         {
             System.IO.Path.Combine(dir, "사용설명서.html"),
@@ -952,7 +1047,7 @@ public partial class MainWindow : Window
     private void ExitApplication()
     {
         Close();
-        System.Windows.Application.Current.Shutdown();
+        Application.Current.Shutdown();
     }
 
     private void Window_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -963,9 +1058,9 @@ public partial class MainWindow : Window
         }
     }
 
-    private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private void Window_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key == WpfKey.F5)
+        if (e.Key == Key.F5)
         {
             _ = RefreshAsync();
         }
@@ -974,7 +1069,7 @@ public partial class MainWindow : Window
     private void RefreshBtn_Click(object sender, RoutedEventArgs e) => _ = RefreshAsync();
     private void PinBtn_Click(object sender, RoutedEventArgs e) => SetTopmost(!_settings.Topmost);
     private void CompactBtn_Click(object sender, RoutedEventArgs e) => SetCompact(!_settings.Compact);
-    private void HideBtn_Click(object sender, RoutedEventArgs e) => Hide();
+    private void HideBtn_Click(object sender, RoutedEventArgs e) => HideToTray();
     private void CloseBtn_Click(object sender, RoutedEventArgs e) => ExitApplication();
 
     private void CardContextMenu_Opened(object sender, RoutedEventArgs e)
@@ -990,19 +1085,19 @@ public partial class MainWindow : Window
     private void MenuRefresh_Click(object sender, RoutedEventArgs e) => _ = RefreshAsync();
     private void MenuTopmost_Click(object sender, RoutedEventArgs e) => SetTopmost(MenuTopmost.IsChecked);
     private void MenuCompact_Click(object sender, RoutedEventArgs e) => SetCompact(MenuCompact.IsChecked);
-    private void MenuAutoStart_Click(object sender, RoutedEventArgs e) => SettingsStore.SetAutoStartEnabled(MenuAutoStart.IsChecked);
+    private void MenuAutoStart_Click(object sender, RoutedEventArgs e) => SetAutoStart(MenuAutoStart.IsChecked);
     private void MenuOpenGuide_Click(object sender, RoutedEventArgs e) => OpenGuide();
     private void MenuCheckUpdate_Click(object sender, RoutedEventArgs e) => _ = CheckForUpdateAsync(userInitiated: true);
     private void UpdateNowBtn_Click(object sender, RoutedEventArgs e) => _ = ApplyUpdateAsync();
     private void MenuOpenData_Click(object sender, RoutedEventArgs e) => OpenDataFolder();
-    private void MenuHide_Click(object sender, RoutedEventArgs e) => Hide();
+    private void MenuHide_Click(object sender, RoutedEventArgs e) => HideToTray();
     private void MenuExit_Click(object sender, RoutedEventArgs e) => ExitApplication();
     private void MenuInstallClaudeHook_Click(object sender, RoutedEventArgs e) => InstallClaudeHook();
     private void MenuUninstallClaudeHook_Click(object sender, RoutedEventArgs e) => UninstallClaudeHook();
 
     private void MenuLoginProvider_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.MenuItem item && item.Tag is string key)
+        if (sender is MenuItem item && item.Tag is string key)
         {
             LaunchProviderLogin(key);
         }
@@ -1010,7 +1105,7 @@ public partial class MainWindow : Window
 
     private void MenuOpacity_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.MenuItem item && double.TryParse(item.Tag?.ToString(), System.Globalization.CultureInfo.InvariantCulture, out var val))
+        if (sender is MenuItem item && double.TryParse(item.Tag?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var val))
         {
             SetOpacity(val);
         }
@@ -1018,7 +1113,7 @@ public partial class MainWindow : Window
 
     private void MenuInterval_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is System.Windows.Controls.MenuItem item && int.TryParse(item.Tag?.ToString(), out var sec))
+        if (sender is MenuItem item && int.TryParse(item.Tag?.ToString(), out var sec))
         {
             SetRefreshInterval(sec);
         }

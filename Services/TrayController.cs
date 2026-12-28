@@ -1,16 +1,73 @@
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using WinForms = System.Windows.Forms;
+using System;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Interop;
 
 namespace AiUsageWidget.Services;
 
+/// <summary>
+/// Pure Win32 Shell_NotifyIconW tray controller.
+/// Avoids loading System.Windows.Forms and System.Drawing to save ~15-25 MB RAM.
+/// </summary>
 public sealed class TrayController : IDisposable
 {
-    private readonly WinForms.NotifyIcon _notifyIcon;
-    private readonly WinForms.ToolStripMenuItem _topmostItem;
-    private readonly WinForms.ToolStripMenuItem _compactItem;
-    private readonly WinForms.ToolStripMenuItem _autoStartItem;
-    private readonly Icon _icon;
+    private const int WmUser = 0x0400;
+    private const int WmTrayCallback = WmUser + 0x101;
+    private const int WmLButtonUp = 0x0202;
+    private const int WmRButtonUp = 0x0205;
+    private const int WmContextMenu = 0x007B;
+
+    private const uint NifMessage = 0x01;
+    private const uint NifIcon = 0x02;
+    private const uint NifTip = 0x04;
+    private const uint NimAdd = 0x00;
+    private const uint NimModify = 0x01;
+    private const uint NimDelete = 0x02;
+
+    private const uint MfString = 0x0000;
+    private const uint MfChecked = 0x0008;
+    private const uint MfPopup = 0x0010;
+    private const uint MfSeparator = 0x0800;
+    private const uint TpmRightButton = 0x0002;
+    private const uint TpmReturnCmd = 0x0100;
+
+    private const uint CmdToggle = 1001;
+    private const uint CmdRefresh = 1002;
+    private const uint CmdLoginAgy = 1010;
+    private const uint CmdLoginCodex = 1011;
+    private const uint CmdLoginClaude = 1012;
+    private const uint CmdHookInstall = 1013;
+    private const uint CmdHookUninstall = 1014;
+    private const uint CmdTopmost = 1020;
+    private const uint CmdCompact = 1021;
+    private const uint CmdOpacity100 = 1030;
+    private const uint CmdOpacity94 = 1031;
+    private const uint CmdOpacity85 = 1032;
+    private const uint CmdOpacity72 = 1033;
+    private const uint CmdInt60 = 1040;
+    private const uint CmdInt120 = 1041;
+    private const uint CmdInt180 = 1042;
+    private const uint CmdInt300 = 1043;
+    private const uint CmdInt600 = 1044;
+    private const uint CmdAutoStart = 1050;
+    private const uint CmdGuide = 1051;
+    private const uint CmdCheckUpdate = 1052;
+    private const uint CmdOpenData = 1053;
+    private const uint CmdExit = 1099;
+
+    private readonly IntPtr _iconHandle;
+    private readonly uint _taskbarCreatedMsg;
+    private HwndSource? _hwndSource;
+    private IntPtr _hwnd;
+    private bool _added;
+    private bool _disposed;
+
+    private bool _topmost;
+    private bool _compact;
+    private double _opacity;
+    private int _refreshSeconds;
+    private bool _autoStart;
+    private string _tooltip = "AI 사용량 위젯";
 
     public event Action? ToggleVisibilityRequested;
     public event Action? RefreshRequested;
@@ -29,194 +86,376 @@ public sealed class TrayController : IDisposable
 
     public TrayController(bool topmost, bool compact, double opacity, int refreshSeconds, bool autoStart)
     {
-        _icon = CreateTrayIcon();
-
-        var menu = new WinForms.ContextMenuStrip();
-
-        var showItem = new WinForms.ToolStripMenuItem("위젯 보이기 / 숨기기");
-        showItem.Click += (_, _) => ToggleVisibilityRequested?.Invoke();
-        menu.Items.Add(showItem);
-
-        var refreshItem = new WinForms.ToolStripMenuItem("지금 새로고침");
-        refreshItem.Click += (_, _) => RefreshRequested?.Invoke();
-        menu.Items.Add(refreshItem);
-
-        var accountsMenu = new WinForms.ToolStripMenuItem("계정 로그인 / 연동 설정");
-        var agyLogin = new WinForms.ToolStripMenuItem("Antigravity 로그인");
-        agyLogin.Click += (_, _) => LoginProviderRequested?.Invoke("antigravity");
-        accountsMenu.DropDownItems.Add(agyLogin);
-
-        var codexLogin = new WinForms.ToolStripMenuItem("GPT (Codex) 로그인");
-        codexLogin.Click += (_, _) => LoginProviderRequested?.Invoke("codex");
-        accountsMenu.DropDownItems.Add(codexLogin);
-
-        var claudeLogin = new WinForms.ToolStripMenuItem("Claude 로그인");
-        claudeLogin.Click += (_, _) => LoginProviderRequested?.Invoke("claude");
-        accountsMenu.DropDownItems.Add(claudeLogin);
-
-        accountsMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
-
-        var hookInstall = new WinForms.ToolStripMenuItem("Claude 자동 연동 켜기");
-        hookInstall.Click += (_, _) => InstallClaudeHookRequested?.Invoke();
-        accountsMenu.DropDownItems.Add(hookInstall);
-
-        var hookRemove = new WinForms.ToolStripMenuItem("Claude 자동 연동 끄기");
-        hookRemove.Click += (_, _) => UninstallClaudeHookRequested?.Invoke();
-        accountsMenu.DropDownItems.Add(hookRemove);
-
-        menu.Items.Add(accountsMenu);
-
-        menu.Items.Add(new WinForms.ToolStripSeparator());
-
-        _topmostItem = new WinForms.ToolStripMenuItem("항상 위에 고정")
-        {
-            CheckOnClick = true,
-            Checked = topmost
-        };
-        _topmostItem.Click += (_, _) => TopmostChanged?.Invoke(_topmostItem.Checked);
-        menu.Items.Add(_topmostItem);
-
-        _compactItem = new WinForms.ToolStripMenuItem("한 줄 간단 보기")
-        {
-            CheckOnClick = true,
-            Checked = compact
-        };
-        _compactItem.Click += (_, _) => CompactChanged?.Invoke(_compactItem.Checked);
-        menu.Items.Add(_compactItem);
-
-        var opacityMenu = new WinForms.ToolStripMenuItem("투명도");
-        foreach (var (label, preset) in new[] { ("100% (진하게)", 1.0), ("94% (기본)", 0.94), ("85%", 0.85), ("72% (연하게)", 0.72) })
-        {
-            var item = new WinForms.ToolStripMenuItem(label)
-            {
-                Checked = Math.Abs(opacity - preset) < 0.03
-            };
-            var captured = preset;
-            item.Click += (_, _) =>
-            {
-                foreach (WinForms.ToolStripMenuItem sibling in opacityMenu.DropDownItems)
-                    sibling.Checked = sibling == item;
-                OpacityChanged?.Invoke(captured);
-            };
-            opacityMenu.DropDownItems.Add(item);
-        }
-        menu.Items.Add(opacityMenu);
-
-        var intervalMenu = new WinForms.ToolStripMenuItem("자동 새로고침 주기");
-        foreach (var (label, sec) in new[] { ("30초마다", 30), ("1분마다 (기본)", 60), ("2분마다", 120), ("5분마다", 300) })
-        {
-            var item = new WinForms.ToolStripMenuItem(label)
-            {
-                Checked = refreshSeconds == sec
-            };
-            var captured = sec;
-            item.Click += (_, _) =>
-            {
-                foreach (WinForms.ToolStripMenuItem sibling in intervalMenu.DropDownItems)
-                    sibling.Checked = sibling == item;
-                RefreshIntervalChanged?.Invoke(captured);
-            };
-            intervalMenu.DropDownItems.Add(item);
-        }
-        menu.Items.Add(intervalMenu);
-
-        menu.Items.Add(new WinForms.ToolStripSeparator());
-
-        _autoStartItem = new WinForms.ToolStripMenuItem("컴퓨터 켤 때 자동 실행")
-        {
-            CheckOnClick = true,
-            Checked = autoStart
-        };
-        _autoStartItem.Click += (_, _) => AutoStartChanged?.Invoke(_autoStartItem.Checked);
-        menu.Items.Add(_autoStartItem);
-
-        var guideItem = new WinForms.ToolStripMenuItem("사용 설명서 열기");
-        guideItem.Click += (_, _) => OpenGuideRequested?.Invoke();
-        menu.Items.Add(guideItem);
-
-        var updateItem = new WinForms.ToolStripMenuItem($"업데이트 확인 ({UpdateService.CurrentVersionTag})");
-        updateItem.Click += (_, _) => CheckUpdateRequested?.Invoke();
-        menu.Items.Add(updateItem);
-
-        var folderItem = new WinForms.ToolStripMenuItem("설정 폴더 열기");
-        folderItem.Click += (_, _) => OpenDataFolderRequested?.Invoke();
-        menu.Items.Add(folderItem);
-
-        menu.Items.Add(new WinForms.ToolStripSeparator());
-
-        var exitItem = new WinForms.ToolStripMenuItem("종료");
-        exitItem.Click += (_, _) => ExitRequested?.Invoke();
-        menu.Items.Add(exitItem);
-
-        _notifyIcon = new WinForms.NotifyIcon
-        {
-            Icon = _icon,
-            Text = "AI 사용량 위젯",
-            Visible = true,
-            ContextMenuStrip = menu
-        };
-        _notifyIcon.MouseClick += (_, e) =>
-        {
-            if (e.Button == WinForms.MouseButtons.Left)
-            {
-                ToggleVisibilityRequested?.Invoke();
-            }
-        };
+        _topmost = topmost;
+        _compact = compact;
+        _opacity = opacity;
+        _refreshSeconds = refreshSeconds;
+        _autoStart = autoStart;
+        _iconHandle = CreateTrayIcon32();
+        _taskbarCreatedMsg = RegisterWindowMessage("TaskbarCreated");
     }
 
-    public void SyncState(bool topmost, bool compact)
+    public void Attach(Window window)
     {
-        _topmostItem.Checked = topmost;
-        _compactItem.Checked = compact;
+        var helper = new WindowInteropHelper(window);
+        _hwnd = helper.EnsureHandle();
+        _hwndSource = HwndSource.FromHwnd(_hwnd);
+        _hwndSource?.AddHook(WndProc);
+        AddNotifyIcon();
+    }
+
+    public void SyncState(bool topmost, bool compact, double opacity, int refreshSeconds, bool autoStart)
+    {
+        _topmost = topmost;
+        _compact = compact;
+        _opacity = opacity;
+        _refreshSeconds = refreshSeconds;
+        _autoStart = autoStart;
     }
 
     public void UpdateTooltip(string summary)
     {
-        var text = summary.Length > 63 ? summary[..63] : summary;
-        _notifyIcon.Text = text;
+        _tooltip = summary.Length > 120 ? summary.Substring(0, 120) : summary;
+        if (!_added || _hwnd == IntPtr.Zero) return;
+
+        var nid = CreateData();
+        nid.uFlags = NifTip;
+        Shell_NotifyIcon(NimModify, ref nid);
     }
 
-    private static Icon CreateTrayIcon()
+    private void AddNotifyIcon()
     {
-        using var bmp = new Bitmap(32, 32);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(Color.Transparent);
+        if (_hwnd == IntPtr.Zero) return;
+        var nid = CreateData();
+        nid.uFlags = NifMessage | NifIcon | NifTip;
+        _added = Shell_NotifyIcon(NimAdd, ref nid);
+    }
 
-        using var bgBrush = new SolidBrush(Color.FromArgb(240, 20, 25, 36));
-        using var borderPen = new Pen(Color.FromArgb(200, 96, 165, 250), 2f);
-        g.FillEllipse(bgBrush, 2, 2, 28, 28);
-        g.DrawEllipse(borderPen, 2, 2, 28, 28);
+    private NotifyIconData CreateData() => new()
+    {
+        cbSize = (uint)Marshal.SizeOf(typeof(NotifyIconData)),
+        hWnd = _hwnd,
+        uID = 1,
+        uCallbackMessage = WmTrayCallback,
+        hIcon = _iconHandle,
+        szTip = _tooltip
+    };
 
-        using var blue = new SolidBrush(Color.FromArgb(255, 96, 165, 250));
-        using var green = new SolidBrush(Color.FromArgb(255, 16, 185, 129));
-        using var amber = new SolidBrush(Color.FromArgb(255, 232, 145, 91));
-        g.FillRectangle(blue, 8, 10, 4, 13);
-        g.FillRectangle(green, 14, 7, 4, 16);
-        g.FillRectangle(amber, 20, 12, 4, 11);
+    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (_taskbarCreatedMsg != 0 && (uint)msg == _taskbarCreatedMsg)
+        {
+            AddNotifyIcon();
+            return IntPtr.Zero;
+        }
 
-        var hIcon = bmp.GetHicon();
+        if (msg == WmTrayCallback)
+        {
+            var mouseMsg = lParam.ToInt32() & 0xFFFF;
+            if (mouseMsg == WmLButtonUp)
+            {
+                ToggleVisibilityRequested?.Invoke();
+                handled = true;
+            }
+            else if (mouseMsg == WmRButtonUp || mouseMsg == WmContextMenu)
+            {
+                ShowNativeContextMenu();
+                handled = true;
+            }
+        }
+
+        return IntPtr.Zero;
+    }
+
+    private void ShowNativeContextMenu()
+    {
+        var menu = CreatePopupMenu();
+        var accountsMenu = CreatePopupMenu();
+        var opacityMenu = CreatePopupMenu();
+        var intervalMenu = CreatePopupMenu();
+
         try
         {
-            using var tmp = Icon.FromHandle(hIcon);
-            return (Icon)tmp.Clone();
+            AppendMenu(menu, MfString, (UIntPtr)CmdToggle, "위젯 보이기 / 숨기기");
+            AppendMenu(menu, MfString, (UIntPtr)CmdRefresh, "지금 새로고침");
+
+            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginAgy, "Antigravity 로그인");
+            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginCodex, "GPT (Codex) 로그인");
+            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdLoginClaude, "Claude 로그인");
+            AppendMenu(accountsMenu, MfSeparator, UIntPtr.Zero, null);
+            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdHookInstall, "Claude 자동 연동 켜기");
+            AppendMenu(accountsMenu, MfString, (UIntPtr)CmdHookUninstall, "Claude 자동 연동 끄기");
+            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)accountsMenu.ToInt64(), "계정 로그인 / 연동 설정");
+
+            AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
+            AppendMenu(menu, MfString | (_topmost ? MfChecked : 0), (UIntPtr)CmdTopmost, "항상 위에 고정");
+            AppendMenu(menu, MfString | (_compact ? MfChecked : 0), (UIntPtr)CmdCompact, "한 줄 간단 보기");
+
+            AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 1.0) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity100, "100% (진하게)");
+            AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 0.94) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity94, "94% (기본)");
+            AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 0.85) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity85, "85%");
+            AppendMenu(opacityMenu, MfString | (Math.Abs(_opacity - 0.72) < 0.03 ? MfChecked : 0), (UIntPtr)CmdOpacity72, "72% (연하게)");
+            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)opacityMenu.ToInt64(), "투명도");
+
+            AppendMenu(intervalMenu, MfString | (_refreshSeconds == 60 ? MfChecked : 0), (UIntPtr)CmdInt60, "1분마다");
+            AppendMenu(intervalMenu, MfString | (_refreshSeconds == 120 ? MfChecked : 0), (UIntPtr)CmdInt120, "2분마다 (기본)");
+            AppendMenu(intervalMenu, MfString | (_refreshSeconds == 180 ? MfChecked : 0), (UIntPtr)CmdInt180, "3분마다");
+            AppendMenu(intervalMenu, MfString | (_refreshSeconds == 300 ? MfChecked : 0), (UIntPtr)CmdInt300, "5분마다");
+            AppendMenu(intervalMenu, MfString | (_refreshSeconds == 600 ? MfChecked : 0), (UIntPtr)CmdInt600, "10분마다");
+            AppendMenu(menu, MfPopup, (UIntPtr)(ulong)intervalMenu.ToInt64(), "자동 새로고침 주기");
+
+            AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
+            AppendMenu(menu, MfString | (_autoStart ? MfChecked : 0), (UIntPtr)CmdAutoStart, "컴퓨터 켤 때 자동 실행");
+            AppendMenu(menu, MfString, (UIntPtr)CmdGuide, "사용 설명서 열기");
+            AppendMenu(menu, MfString, (UIntPtr)CmdCheckUpdate, $"업데이트 확인 ({UpdateService.CurrentVersionTag})");
+            AppendMenu(menu, MfString, (UIntPtr)CmdOpenData, "설정 폴더 열기");
+            AppendMenu(menu, MfSeparator, UIntPtr.Zero, null);
+            AppendMenu(menu, MfString, (UIntPtr)CmdExit, "종료");
+
+            GetCursorPos(out var pt);
+            SetForegroundWindow(_hwnd);
+            var cmd = TrackPopupMenuEx(menu, TpmRightButton | TpmReturnCmd, pt.X, pt.Y, _hwnd, IntPtr.Zero);
+            PostMessage(_hwnd, 0, IntPtr.Zero, IntPtr.Zero);
+
+            DispatchCommand(cmd);
         }
         finally
         {
-            NativeMethods.DestroyIcon(hIcon);
+            DestroyMenu(menu);
+        }
+    }
+
+    private void DispatchCommand(uint cmd)
+    {
+        switch (cmd)
+        {
+            case CmdToggle: ToggleVisibilityRequested?.Invoke(); break;
+            case CmdRefresh: RefreshRequested?.Invoke(); break;
+            case CmdLoginAgy: LoginProviderRequested?.Invoke("antigravity"); break;
+            case CmdLoginCodex: LoginProviderRequested?.Invoke("codex"); break;
+            case CmdLoginClaude: LoginProviderRequested?.Invoke("claude"); break;
+            case CmdHookInstall: InstallClaudeHookRequested?.Invoke(); break;
+            case CmdHookUninstall: UninstallClaudeHookRequested?.Invoke(); break;
+            case CmdTopmost: TopmostChanged?.Invoke(!_topmost); break;
+            case CmdCompact: CompactChanged?.Invoke(!_compact); break;
+            case CmdOpacity100: OpacityChanged?.Invoke(1.0); break;
+            case CmdOpacity94: OpacityChanged?.Invoke(0.94); break;
+            case CmdOpacity85: OpacityChanged?.Invoke(0.85); break;
+            case CmdOpacity72: OpacityChanged?.Invoke(0.72); break;
+            case CmdInt60: RefreshIntervalChanged?.Invoke(60); break;
+            case CmdInt120: RefreshIntervalChanged?.Invoke(120); break;
+            case CmdInt180: RefreshIntervalChanged?.Invoke(180); break;
+            case CmdInt300: RefreshIntervalChanged?.Invoke(300); break;
+            case CmdInt600: RefreshIntervalChanged?.Invoke(600); break;
+            case CmdAutoStart: AutoStartChanged?.Invoke(!_autoStart); break;
+            case CmdGuide: OpenGuideRequested?.Invoke(); break;
+            case CmdCheckUpdate: CheckUpdateRequested?.Invoke(); break;
+            case CmdOpenData: OpenDataFolderRequested?.Invoke(); break;
+            case CmdExit: ExitRequested?.Invoke(); break;
+        }
+    }
+
+    private static IntPtr CreateTrayIcon32()
+    {
+        const int size = 32;
+        var pixels = new uint[size * size];
+
+        // Render circular dark badge with blue ring + 3 colored bars (blue, green, amber)
+        for (var y = 0; y < size; y++)
+        {
+            for (var x = 0; x < size; x++)
+            {
+                var dx = x - 15.5;
+                var dy = y - 15.5;
+                var dist = Math.Sqrt(dx * dx + dy * dy);
+
+                uint col = 0x00000000;
+                if (dist <= 13.0)
+                {
+                    col = 0xF0141924;
+                }
+                else if (dist <= 14.8)
+                {
+                    col = 0xD860A5FA;
+                }
+
+                if (x >= 8 && x <= 11 && y >= 10 && y <= 22) col = 0xFF60A5FA;
+                else if (x >= 14 && x <= 17 && y >= 7 && y <= 22) col = 0xFF10B981;
+                else if (x >= 20 && x <= 23 && y >= 12 && y <= 22) col = 0xFFE8915B;
+
+                pixels[y * size + x] = col;
+            }
+        }
+
+        var bmi = new BitmapV5Header
+        {
+            bV5Size = (uint)Marshal.SizeOf(typeof(BitmapV5Header)),
+            bV5Width = size,
+            bV5Height = -size, // top-down
+            bV5Planes = 1,
+            bV5BitCount = 32,
+            bV5Compression = 3, // BI_BITFIELDS
+            bV5RedMask = 0x00FF0000,
+            bV5GreenMask = 0x0000FF00,
+            bV5BlueMask = 0x000000FF,
+            bV5AlphaMask = 0xFF000000
+        };
+
+        var hdc = GetDC(IntPtr.Zero);
+        IntPtr colorBmp = IntPtr.Zero;
+        IntPtr maskBmp = IntPtr.Zero;
+        try
+        {
+            colorBmp = CreateDIBSection(hdc, ref bmi, 0, out var bits, IntPtr.Zero, 0);
+            if (colorBmp == IntPtr.Zero || bits == IntPtr.Zero) return IntPtr.Zero;
+
+            var rawBytes = new byte[pixels.Length * 4];
+            Buffer.BlockCopy(pixels, 0, rawBytes, 0, rawBytes.Length);
+            Marshal.Copy(rawBytes, 0, bits, rawBytes.Length);
+
+            maskBmp = CreateBitmap(size, size, 1, 1, IntPtr.Zero);
+            var ii = new IconInfo
+            {
+                fIcon = true,
+                hbmMask = maskBmp,
+                hbmColor = colorBmp
+            };
+            return CreateIconIndirect(ref ii);
+        }
+        finally
+        {
+            if (colorBmp != IntPtr.Zero) DeleteObject(colorBmp);
+            if (maskBmp != IntPtr.Zero) DeleteObject(maskBmp);
+            if (hdc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdc);
         }
     }
 
     public void Dispose()
     {
-        _notifyIcon.Visible = false;
-        _notifyIcon.Dispose();
-        _icon.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+
+        if (_added && _hwnd != IntPtr.Zero)
+        {
+            var nid = CreateData();
+            Shell_NotifyIcon(NimDelete, ref nid);
+            _added = false;
+        }
+
+        _hwndSource?.RemoveHook(WndProc);
+        if (_iconHandle != IntPtr.Zero)
+        {
+            DestroyIcon(_iconHandle);
+        }
     }
 
-    private static class NativeMethods
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyIconData
     {
-        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-        public static extern bool DestroyIcon(IntPtr hIcon);
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uID;
+        public uint uFlags;
+        public uint uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string szTip;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PointStruct
+    {
+        public int X;
+        public int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IconInfo
+    {
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BitmapV5Header
+    {
+        public uint bV5Size;
+        public int bV5Width;
+        public int bV5Height;
+        public ushort bV5Planes;
+        public ushort bV5BitCount;
+        public uint bV5Compression;
+        public uint bV5SizeImage;
+        public int bV5XPelsPerMeter;
+        public int bV5YPelsPerMeter;
+        public uint bV5ClrUsed;
+        public uint bV5ClrImportant;
+        public uint bV5RedMask;
+        public uint bV5GreenMask;
+        public uint bV5BlueMask;
+        public uint bV5AlphaMask;
+        public uint bV5CSType;
+        public int bV5EndpointsR_X, bV5EndpointsR_Y, bV5EndpointsR_Z;
+        public int bV5EndpointsG_X, bV5EndpointsG_Y, bV5EndpointsG_Z;
+        public int bV5EndpointsB_X, bV5EndpointsB_Y, bV5EndpointsB_Z;
+        public uint bV5GammaRed;
+        public uint bV5GammaGreen;
+        public uint bV5GammaBlue;
+        public uint bV5Intent;
+        public uint bV5ProfileData;
+        public uint bV5ProfileSize;
+        public uint bV5Reserved;
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool Shell_NotifyIcon(uint dwMessage, ref NotifyIconData lpdata);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CreatePopupMenu();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool AppendMenu(IntPtr hMenu, uint uFlags, UIntPtr uIDNewItem, string? lpNewItem);
+
+    [DllImport("user32.dll")]
+    private static extern uint TrackPopupMenuEx(IntPtr hmenu, uint fuFlags, int x, int y, IntPtr hwnd, IntPtr lptpm);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyMenu(IntPtr hMenu);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out PointStruct lpPoint);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr CreateIconIndirect(ref IconInfo piconinfo);
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BitmapV5Header pbmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateBitmap(int nWidth, int nHeight, uint cPlanes, uint cBitsPerPel, IntPtr lpvBits);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
 }

@@ -1,25 +1,39 @@
+using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Reflection;
 using System.Text;
-using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace AiUsageWidget.Services;
 
-public sealed record UpdateInfo(
-    string TagName,
-    Version Version,
-    string DownloadUrl,
-    string ReleasePageUrl,
-    long AssetSizeBytes);
+public sealed class UpdateInfo
+{
+    public string TagName { get; }
+    public Version Version { get; }
+    public string DownloadUrl { get; }
+    public string ReleasePageUrl { get; }
+    public long AssetSizeBytes { get; }
+
+    public UpdateInfo(string tagName, Version version, string downloadUrl, string releasePageUrl, long assetSizeBytes)
+    {
+        TagName = tagName;
+        Version = version;
+        DownloadUrl = downloadUrl;
+        ReleasePageUrl = releasePageUrl;
+        AssetSizeBytes = assetSizeBytes;
+    }
+}
 
 public sealed class UpdateService
 {
     public const string RepoOwner = "yeominsoo";
     public const string RepoName = "ai-usage-widget";
-    private const string LatestReleaseApiUrl = $"https://api.github.com/repos/{RepoOwner}/{RepoName}/releases/latest";
+    private const string LatestReleaseApiUrl = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases/latest";
     private const string AssetFileName = "AiUsageWidget-win-x64.zip";
 
     private static readonly HttpClient ApiHttp = CreateHttpClient(TimeSpan.FromSeconds(12));
@@ -34,14 +48,14 @@ public sealed class UpdateService
                 .InformationalVersion;
             if (!string.IsNullOrWhiteSpace(infoVer))
             {
-                var clean = infoVer.Split('+', '-')[0];
+                var clean = infoVer!.Split('+', '-')[0];
                 if (Version.TryParse(clean, out var parsed))
                 {
                     return NormalizeVersion(parsed);
                 }
             }
 
-            return NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 0, 0));
+            return NormalizeVersion(Assembly.GetExecutingAssembly().GetName().Version ?? new Version(1, 0, 1));
         }
     }
 
@@ -54,33 +68,33 @@ public sealed class UpdateService
             using var res = await ApiHttp.GetAsync(LatestReleaseApiUrl, ct);
             if (!res.IsSuccessStatusCode) return null;
 
-            await using var stream = await res.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            var root = doc.RootElement;
+            var json = await res.Content.ReadAsStringAsync();
+            var root = SimpleJson.ParseObject(json);
+            if (root is null) return null;
 
-            if (root.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True) return null;
-            if (root.TryGetProperty("prerelease", out var pre) && pre.ValueKind == JsonValueKind.True) return null;
+            if (SimpleJson.GetBool(root, "draft") == true) return null;
+            if (SimpleJson.GetBool(root, "prerelease") == true) return null;
 
-            var tagName = root.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
-            var releaseUrl = root.TryGetProperty("html_url", out var urlEl)
-                ? urlEl.GetString() ?? $"https://github.com/{RepoOwner}/{RepoName}/releases"
-                : $"https://github.com/{RepoOwner}/{RepoName}/releases";
+            var tagName = SimpleJson.GetString(root, "tag_name") ?? "";
+            var releaseUrl = SimpleJson.GetString(root, "html_url")
+                ?? $"https://github.com/{RepoOwner}/{RepoName}/releases";
 
             if (!TryParseTagVersion(tagName, out var remoteVersion)) return null;
             if (remoteVersion <= CurrentVersion) return null;
 
-            if (!root.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
-            {
-                return null;
-            }
+            var assets = SimpleJson.GetList(root, "assets");
+            if (assets is null) return null;
 
-            foreach (var asset in assets.EnumerateArray())
+            foreach (var item in assets)
             {
-                var name = asset.TryGetProperty("name", out var nEl) ? nEl.GetString() ?? "" : "";
+                var asset = item as Dictionary<string, object?>;
+                if (asset is null) continue;
+
+                var name = SimpleJson.GetString(asset, "name") ?? "";
                 if (!name.Equals(AssetFileName, StringComparison.OrdinalIgnoreCase)) continue;
 
-                var dlUrl = asset.TryGetProperty("browser_download_url", out var dlEl) ? dlEl.GetString() ?? "" : "";
-                var size = asset.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : 0L;
+                var dlUrl = SimpleJson.GetString(asset, "browser_download_url") ?? "";
+                var size = SimpleJson.GetLong(asset, "size") ?? 0L;
                 if (!IsAllowedDownloadUrl(dlUrl)) continue;
 
                 return new UpdateInfo(tagName, remoteVersion, dlUrl, releaseUrl, size);
@@ -88,7 +102,7 @@ public sealed class UpdateService
         }
         catch
         {
-            // Offline or API rate limit: silently ignore background check errors
+            // Silently ignore offline / transient errors
         }
 
         return null;
@@ -99,14 +113,14 @@ public sealed class UpdateService
         Action<int>? onProgressPercent,
         CancellationToken ct)
     {
-        var currentExe = Environment.ProcessPath;
+        var currentExe = RuntimeCompat.ExecutablePath;
         if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
         {
             return (false, "현재 실행 파일 경로를 찾을 수 없습니다.");
         }
 
         var installDir = Path.GetDirectoryName(currentExe)!;
-        var stageDir = Path.Combine(Path.GetTempPath(), $"AiUsageWidget-update-{update.Version}-{Environment.ProcessId}");
+        var stageDir = Path.Combine(Path.GetTempPath(), $"AiUsageWidget-update-{update.Version}-{RuntimeCompat.CurrentPid}");
         var zipPath = Path.Combine(stageDir, AssetFileName);
         var extractDir = Path.Combine(stageDir, "extracted");
 
@@ -122,20 +136,20 @@ public sealed class UpdateService
                 }
 
                 var totalBytes = res.Content.Headers.ContentLength ?? update.AssetSizeBytes;
-                await using var netStream = await res.Content.ReadAsStreamAsync(ct);
-                await using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                using var netStream = await res.Content.ReadAsStreamAsync();
+                using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
 
                 var buffer = new byte[81920];
                 long received = 0;
                 int lastReported = -1;
                 int read;
-                while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct)) > 0)
+                while ((read = await netStream.ReadAsync(buffer, 0, buffer.Length, ct)) > 0)
                 {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, read), ct);
+                    await fileStream.WriteAsync(buffer, 0, read, ct);
                     received += read;
                     if (totalBytes > 0)
                     {
-                        var pct = (int)Math.Clamp(received * 100L / totalBytes, 0, 100);
+                        var pct = (int)RuntimeCompat.Clamp(received * 100L / totalBytes, 0, 100);
                         if (pct != lastReported)
                         {
                             lastReported = pct;
@@ -145,7 +159,7 @@ public sealed class UpdateService
                 }
             }
 
-            ZipFile.ExtractToDirectory(zipPath, extractDir, overwriteFiles: true);
+            ZipFile.ExtractToDirectory(zipPath, extractDir);
             var newExe = Path.Combine(extractDir, Path.GetFileName(currentExe));
             if (!File.Exists(newExe))
             {
@@ -153,7 +167,7 @@ public sealed class UpdateService
             }
 
             var scriptPath = Path.Combine(stageDir, "apply-update.ps1");
-            var script = BuildApplyScript(Environment.ProcessId, extractDir, installDir, currentExe, stageDir);
+            var script = BuildApplyScript(RuntimeCompat.CurrentPid, extractDir, installDir, currentExe, stageDir);
             File.WriteAllText(scriptPath, script, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
             Process.Start(new ProcessStartInfo

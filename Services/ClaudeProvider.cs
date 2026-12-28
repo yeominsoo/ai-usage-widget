@@ -1,8 +1,13 @@
+using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
-using System.Text.Json;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 using AiUsageWidget.Models;
 
 namespace AiUsageWidget.Services;
@@ -44,7 +49,7 @@ public sealed class ClaudeProvider
         get
         {
             var overrideDir = Environment.GetEnvironmentVariable("AI_USAGE_WIDGET_DATA_DIR");
-            if (!string.IsNullOrWhiteSpace(overrideDir)) return overrideDir;
+            if (!string.IsNullOrWhiteSpace(overrideDir)) return overrideDir!;
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AiUsageWidget");
         }
     }
@@ -55,7 +60,6 @@ public sealed class ClaudeProvider
     {
         var exe = ResolveExecutable();
 
-        // 1. Primary path: live official CLI `claude -p "/usage"` (0 tokens, works even when using Claude Desktop / Web!)
         if (exe is not null)
         {
             var live = await FetchFromCliUsageAsync(exe, ct);
@@ -67,20 +71,17 @@ public sealed class ClaudeProvider
             }
         }
 
-        // 2. Fallback: statusLine cache or local AgentDashboard cache
         var fromCache = await TryFetchFromCacheAsync(ct);
         if (fromCache is not null)
         {
             return fromCache;
         }
 
-        // 3. Keep last live result briefly on transient CLI hiccups (< 15 min)
         if (_lastLiveSuccess is not null && DateTimeOffset.Now - _lastLiveAt < TimeSpan.FromMinutes(15))
         {
             return _lastLiveSuccess;
         }
 
-        // 4. Diagnose setup / login state clearly
         if (exe is null)
         {
             return new ProviderUsage
@@ -101,7 +102,7 @@ public sealed class ClaudeProvider
         }
 
         var auth = await CheckAuthStatusAsync(exe, ct);
-        if (auth is { LoggedIn: false })
+        if (auth is not null && !auth.LoggedIn)
         {
             return new ProviderUsage
             {
@@ -121,7 +122,7 @@ public sealed class ClaudeProvider
             };
         }
 
-        var badge = !string.IsNullOrWhiteSpace(auth?.SubscriptionType) ? auth.SubscriptionType.ToUpperInvariant() : "claude";
+        var badge = !string.IsNullOrWhiteSpace(auth?.SubscriptionType) ? auth!.SubscriptionType!.ToUpperInvariant() : "claude";
         return new ProviderUsage
         {
             Key = "claude",
@@ -156,22 +157,12 @@ public sealed class ClaudeProvider
             }
 
             string textToParse = stdout;
-            try
+            var root = SimpleJson.ParseObject(stdout);
+            if (root is not null)
             {
-                using var doc = JsonDocument.Parse(stdout);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("is_error", out var isErr) && isErr.ValueKind == JsonValueKind.True)
-                {
-                    return null;
-                }
-                if (root.TryGetProperty("result", out var resEl) && resEl.ValueKind == JsonValueKind.String)
-                {
-                    textToParse = resEl.GetString() ?? "";
-                }
-            }
-            catch
-            {
-                // Fall back to parsing plain stdout text directly
+                if (SimpleJson.GetBool(root, "is_error") == true) return null;
+                var resText = SimpleJson.GetString(root, "result");
+                if (resText is not null) textToParse = resText;
             }
 
             var buckets = ParseUsageText(textToParse);
@@ -185,7 +176,7 @@ public sealed class ClaudeProvider
                 var auth = await CheckAuthStatusAsync(exe, ct);
                 if (!string.IsNullOrWhiteSpace(auth?.SubscriptionType))
                 {
-                    _cachedPlanBadge = auth.SubscriptionType.ToUpperInvariant();
+                    _cachedPlanBadge = auth!.SubscriptionType!.ToUpperInvariant();
                 }
             }
 
@@ -211,10 +202,12 @@ public sealed class ClaudeProvider
         var buckets = new List<QuotaBucket>();
         if (string.IsNullOrWhiteSpace(text)) return buckets;
 
-        var lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(l => l.Trim())
+            .Where(l => l.Length > 0);
+
         foreach (var line in lines)
         {
-            // Stop at the diagnostic breakdown section ("What's contributing to your usage?")
             if (line.StartsWith("What's contributing", StringComparison.OrdinalIgnoreCase))
             {
                 break;
@@ -230,7 +223,7 @@ public sealed class ClaudeProvider
             }
 
             var isRemaining = match.Groups["kind"].Value.Equals("remaining", StringComparison.OrdinalIgnoreCase);
-            var remainingPct = Math.Clamp(isRemaining ? pctVal : 100.0 - pctVal, 0.0, 100.0);
+            var remainingPct = RuntimeCompat.Clamp(isRemaining ? pctVal : 100.0 - pctVal, 0.0, 100.0);
 
             DateTimeOffset? resetsAt = null;
             var rest = match.Groups["rest"].Value;
@@ -258,21 +251,21 @@ public sealed class ClaudeProvider
 
     private static (string Id, string Label, bool IsSecondary) MapBucketLabel(string title)
     {
-        if (title.Contains("Current session", StringComparison.OrdinalIgnoreCase) ||
-            title.Contains("5-hour", StringComparison.OrdinalIgnoreCase) ||
-            title.Contains("5h", StringComparison.OrdinalIgnoreCase))
+        if (RuntimeCompat.ContainsIgnoreCase(title, "Current session") ||
+            RuntimeCompat.ContainsIgnoreCase(title, "5-hour") ||
+            RuntimeCompat.ContainsIgnoreCase(title, "5h"))
         {
             return ("five_hour", "5h", false);
         }
 
-        if (title.Contains("Current week", StringComparison.OrdinalIgnoreCase) ||
-            title.Contains("Weekly", StringComparison.OrdinalIgnoreCase))
+        if (RuntimeCompat.ContainsIgnoreCase(title, "Current week") ||
+            RuntimeCompat.ContainsIgnoreCase(title, "Weekly"))
         {
             var parenStart = title.IndexOf('(');
             var parenEnd = title.IndexOf(')');
             if (parenStart >= 0 && parenEnd > parenStart)
             {
-                var scope = title[(parenStart + 1)..parenEnd].Trim();
+                var scope = title.Substring(parenStart + 1, parenEnd - parenStart - 1).Trim();
                 if (scope.Equals("all models", StringComparison.OrdinalIgnoreCase))
                 {
                     return ("seven_day", "7d", false);
@@ -295,18 +288,16 @@ public sealed class ClaudeProvider
         {
             if (DateTime.TryParseExact(clean, fmt, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out var parsed))
             {
-                if (!fmt.Contains("yyyy", StringComparison.Ordinal))
+                if (fmt.IndexOf("yyyy", StringComparison.Ordinal) < 0)
                 {
-                    if (!fmt.Contains("MMM", StringComparison.Ordinal))
+                    if (fmt.IndexOf("MMM", StringComparison.Ordinal) < 0)
                     {
-                        // Time-only (e.g., "1:10pm"): use today, or tomorrow if already passed
                         var candidate = new DateTime(now.Year, now.Month, now.Day, parsed.Hour, parsed.Minute, 0, DateTimeKind.Local);
                         if (candidate <= now.AddMinutes(-1)) candidate = candidate.AddDays(1);
                         return new DateTimeOffset(candidate);
                     }
                     else
                     {
-                        // Month + day without year (e.g., "Dec 28, 1:10pm")
                         var candidate = new DateTime(now.Year, parsed.Month, parsed.Day, parsed.Hour, parsed.Minute, 0, DateTimeKind.Local);
                         if (candidate < now.AddDays(-30)) candidate = candidate.AddYears(1);
                         return new DateTimeOffset(candidate);
@@ -351,13 +342,18 @@ public sealed class ClaudeProvider
             DisplayName = "Claude",
             AccentHex = Accent,
             Status = ProviderStatus.Ok,
-            Badge = string.IsNullOrWhiteSpace(cached.Model) ? "cache" : ShortModel(cached.Model),
+            Badge = string.IsNullOrWhiteSpace(cached.Model) ? "cache" : ShortModel(cached.Model!),
             UpdatedAt = updatedAt,
             Buckets = buckets
         };
     }
 
-    private sealed record ClaudeAuthInfo(bool LoggedIn, string? SubscriptionType, string? Email);
+    private sealed class ClaudeAuthInfo
+    {
+        public bool LoggedIn { get; set; }
+        public string? SubscriptionType { get; set; }
+        public string? Email { get; set; }
+    }
 
     private static async Task<ClaudeAuthInfo?> CheckAuthStatusAsync(string exe, CancellationToken ct)
     {
@@ -366,19 +362,17 @@ public sealed class ClaudeProvider
             var (code, stdout, _) = await ProcessRunner.RunAsync(exe, "auth status", 8_000, ct);
             if (string.IsNullOrWhiteSpace(stdout))
             {
-                return code == 0 ? new ClaudeAuthInfo(true, null, null) : new ClaudeAuthInfo(false, null, null);
+                return new ClaudeAuthInfo { LoggedIn = code == 0 };
             }
 
-            using var doc = JsonDocument.Parse(stdout);
-            var root = doc.RootElement;
-            var loggedIn = root.TryGetProperty("loggedIn", out var li) && li.ValueKind == JsonValueKind.True;
-            var sub = root.TryGetProperty("subscriptionType", out var st) && st.ValueKind == JsonValueKind.String
-                ? st.GetString()
-                : null;
-            var email = root.TryGetProperty("email", out var em) && em.ValueKind == JsonValueKind.String
-                ? em.GetString()
-                : null;
-            return new ClaudeAuthInfo(loggedIn, sub, email);
+            var root = SimpleJson.ParseObject(stdout);
+            if (root is null) return new ClaudeAuthInfo { LoggedIn = code == 0 };
+            return new ClaudeAuthInfo
+            {
+                LoggedIn = SimpleJson.GetBool(root, "loggedIn") == true,
+                SubscriptionType = SimpleJson.GetString(root, "subscriptionType"),
+                Email = SimpleJson.GetString(root, "email")
+            };
         }
         catch
         {
@@ -389,7 +383,7 @@ public sealed class ClaudeProvider
     private static void AddWindow(List<QuotaBucket> list, string id, string label, ClaudeWindowLimit? window)
     {
         if (window?.UsedPercentage is null) return;
-        var remaining = Math.Clamp(100.0 - window.UsedPercentage.Value, 0.0, 100.0);
+        var remaining = RuntimeCompat.Clamp(100.0 - window.UsedPercentage.Value, 0.0, 100.0);
         DateTimeOffset? resetsAt = window.ResetsAt is > 0
             ? DateTimeOffset.FromUnixTimeSeconds(window.ResetsAt.Value)
             : null;
@@ -409,7 +403,24 @@ public sealed class ClaudeProvider
         {
             if (!File.Exists(CacheFilePath)) return null;
             using var fs = new FileStream(CacheFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            return JsonSerializer.Deserialize<ClaudeRateLimitsCache>(fs);
+            using var sr = new StreamReader(fs, Encoding.UTF8);
+            var root = SimpleJson.ParseObject(sr.ReadToEnd());
+            if (root is null) return null;
+
+            var rl = SimpleJson.GetObj(root, "rate_limits");
+            return new ClaudeRateLimitsCache
+            {
+                UpdatedAtMs = SimpleJson.GetLong(root, "updated_at") ?? 0,
+                LastSeenAtMs = SimpleJson.GetLong(root, "last_seen_at") ?? 0,
+                Model = SimpleJson.GetString(root, "model"),
+                SessionId = SimpleJson.GetString(root, "session_id"),
+                CostUsd = SimpleJson.GetDouble(root, "cost_usd"),
+                RateLimits = rl is null ? null : new ClaudeRateLimitsPayload
+                {
+                    FiveHour = ParseWindowObj(SimpleJson.GetObj(rl, "five_hour")),
+                    SevenDay = ParseWindowObj(SimpleJson.GetObj(rl, "seven_day"))
+                }
+            };
         }
         catch
         {
@@ -423,23 +434,17 @@ public sealed class ClaudeProvider
         {
             using var res = await Http.GetAsync("http://127.0.0.1:8770/api/state", ct);
             if (!res.IsSuccessStatusCode) return null;
-            await using var stream = await res.Content.ReadAsStreamAsync(ct);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
-            if (!doc.RootElement.TryGetProperty("rl", out var rl) ||
-                !rl.TryGetProperty("claude", out var claude) ||
-                claude.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
+            var json = await res.Content.ReadAsStringAsync();
+            var root = SimpleJson.ParseObject(json);
+            var rl = SimpleJson.GetObj(root, "rl");
+            var claude = SimpleJson.GetObj(rl, "claude");
+            if (claude is null) return null;
 
-            var at = claude.TryGetProperty("at", out var atEl) && atEl.TryGetInt64(out var atVal)
-                ? atVal
-                : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-
+            var at = SimpleJson.GetLong(claude, "at") ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var payload = new ClaudeRateLimitsPayload
             {
-                FiveHour = ParseOfficeWindow(claude, "five_hour"),
-                SevenDay = ParseOfficeWindow(claude, "seven_day")
+                FiveHour = ParseWindowObj(SimpleJson.GetObj(claude, "five_hour")),
+                SevenDay = ParseWindowObj(SimpleJson.GetObj(claude, "seven_day"))
             };
             if (payload.FiveHour is null && payload.SevenDay is null) return null;
 
@@ -456,22 +461,22 @@ public sealed class ClaudeProvider
         }
     }
 
-    private static ClaudeWindowLimit? ParseOfficeWindow(JsonElement parent, string key)
+    private static ClaudeWindowLimit? ParseWindowObj(Dictionary<string, object?>? obj)
     {
-        if (!parent.TryGetProperty(key, out var el) || el.ValueKind != JsonValueKind.Object) return null;
-        if (!el.TryGetProperty("used_percentage", out var usedEl) || usedEl.ValueKind != JsonValueKind.Number) return null;
-        long? resets = el.TryGetProperty("resets_at", out var rEl) && rEl.TryGetInt64(out var rv) ? rv : null;
+        if (obj is null) return null;
+        var used = SimpleJson.GetDouble(obj, "used_percentage");
+        if (!used.HasValue) return null;
         return new ClaudeWindowLimit
         {
-            UsedPercentage = usedEl.GetDouble(),
-            ResetsAt = resets
+            UsedPercentage = used.Value,
+            ResetsAt = SimpleJson.GetLong(obj, "resets_at")
         };
     }
 
     private static string ShortModel(string model)
     {
-        var clean = model.Replace("Claude ", "", StringComparison.OrdinalIgnoreCase).Trim();
-        return clean.Length > 14 ? clean[..14] : clean;
+        var clean = Regex.Replace(model, "^Claude\\s+", "", RegexOptions.IgnoreCase).Trim();
+        return clean.Length > 14 ? clean.Substring(0, 14) : clean;
     }
 
     public static string? ResolveExecutable()
